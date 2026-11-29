@@ -273,6 +273,11 @@ def fmt_coop(stats):
     return f"炼狱合作奖牌（共{MAPS}图）：{medals}   打过的最高难度：{DIFFS[best]}"
 
 
+def streak(n):
+    """aoe4world 用负数表示连败。"""
+    return f"连胜{n}" if n >= 0 else f"连败{-n}"
+
+
 def region(player):
     """country 来自对方 Steam 资料，可能没填或乱填。"""
     code = (player.get("country") or "").lower()
@@ -357,7 +362,7 @@ def run_gui():
             modes = p.get("modes") or {}
             for key, label in MODES:
                 v = modes.get(key)
-                text = f"{label} {v['games_count']}局 · 胜率{v['win_rate']:.0f}%" if v else f"{label} 无记录"
+                text = f"{label} {v['games_count']}局 · 胜率{v['win_rate']:.0f}% · {streak(v['streak'])}" if v else f"{label} 无记录"
                 lab(row, text + "    ", 10, FG if v else MUTED)
         else:
             lab(row, f"aoe4world 查询失败：{p}", 9, BAD)
@@ -496,6 +501,7 @@ def self_test():
     assert with_me(rec + more, 2002) == (3, 1)
     assert map_name("rogue_forest_coop") == "森林之主" and map_name("rogue_tughlaq_jungle_coop") == "雷鸣与号角"
     assert map_name("xyz") == "xyz" and map_name(None) == ""
+    assert streak(2) == "连胜2" and streak(-1) == "连败1" and streak(0) == "连胜0"
     assert my_id('(I) [1]: message=[0,"PresenceMessage",523568,[[1]]]') == "523568" and my_id("") is None
     assert coop_info({30007: 2702, 30015: 2100}) == ({"金": 1, "银": 1, "铜": 0}, 7) and coop_info({})[1] is None
     hp = path[:-4] + ".html"
