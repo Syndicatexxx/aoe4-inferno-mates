@@ -337,7 +337,7 @@ def run_gui():
         info = state["info"].get(pid, {})
         p, coop = info.get("player"), info.get("coop")
         if isinstance(p, dict):
-            lab(top, "你" if is_me else region(p), 9, MUTED, side="right")
+            lab(top, f"你 · {region(p)}" if is_me else region(p), 9, MUTED, side="right")
         if not info:
             lab(c, "查询中…", 9, MUTED, fill="x")
             return
