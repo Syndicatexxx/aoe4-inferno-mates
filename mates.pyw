@@ -215,10 +215,22 @@ def summary(records):
     return f"本地记录：{len(mine)} 局  金{c['金']} 银{c['银']} 铜{c['铜']} 其他{other}"
 
 
-def together(records, pid):
-    """这个玩家和我同局过几次（只算本地记录里的）。"""
-    me = {r["matchID"] for r in records if str(r["是我"]) == "1"}
-    return sum(r["profile_id"] == str(pid) and r["matchID"] in me and str(r["是我"]) != "1" for r in records)
+def with_me(records, pid):
+    """本地记录里这个玩家和我同局几次、其中几次金牌胜（只有“胜且金牌”算赢）。"""
+    mine = {r["matchID"]: r for r in records if str(r["是我"]) == "1"}
+    games = {r["matchID"] for r in records if r["profile_id"] == str(pid) and r["matchID"] in mine and str(r["是我"]) != "1"}
+    gold = sum(mine[m]["结果"] == "胜" and mine[m]["奖牌"] == "金" for m in games)
+    return len(games), gold
+
+
+MAP_NAMES = (("coast", "争夺海岸"), ("daimyo", "大名风云"), ("forest", "森林之主"), ("steppe", "寸草必争"),
+             ("sea_raid", "海上劫掠者"), ("scot", "地峡入侵"), ("desert", "失落沙漠"), ("tughlaq", "雷鸣与号角"),
+             ("jungle", "雷鸣与号角"))
+
+
+def map_name(scenario):
+    s = (scenario or "").lower()
+    return next((zh for key, zh in MAP_NAMES if key in s), scenario or "")
 
 
 def fetch(pid):
@@ -233,26 +245,35 @@ def fetch_relic(pid):
         return {s["avatarstat_id"]: s["value"] for s in json.load(r).get("avatarStatsForProfile", [])}
 
 
-def fmt_coop(stats):
-    """合作各图在炼狱难度的奖牌数，以及打过的最高难度。"""
+def coop_info(stats):
+    """合作各图在炼狱难度的奖牌数 {金,银,铜} 和打过的最高难度序号（没有记录为 None）。"""
     best = max((d for k in range(MAPS) for d in range(TOP + 1) if 30000 + 8 * k + d in stats), default=None)
-    if best is None:
-        return "合作关卡：没有任何记录（新手）"
     count = {name: 0 for _, name in MEDALS}
     for k in range(MAPS):
-        t = stats.get(30000 + 8 * k + TOP, 0)
-        name = next((n for sec, n in MEDALS if t >= sec), None)
+        name = next((n for sec, n in MEDALS if stats.get(30000 + 8 * k + TOP, 0) >= sec), None)
         if name:
             count[name] += 1
+    return count, best
+
+
+def fmt_coop(stats):
+    count, best = coop_info(stats)
+    if best is None:
+        return "合作关卡：没有任何记录（新手）"
     medals = " ".join(f"{n}{c}" for n, c in count.items())
     return f"炼狱合作奖牌（共{MAPS}图）：{medals}   打过的最高难度：{DIFFS[best]}"
+
+
+def region(player):
+    """country 来自对方 Steam 资料，可能没填或乱填。"""
+    code = (player.get("country") or "").lower()
+    return COUNTRIES.get(code, code.upper() or "未填")
 
 
 def fmt(player):
     """player = aoe4world 玩家资料；country 来自对方 Steam 资料，可能没填或乱填。"""
     modes = player.get("modes") or {}
-    code = (player.get("country") or "").lower()
-    parts = [f"地区：{COUNTRIES.get(code, code.upper() or '未填')}"]
+    parts = [f"地区：{region(player)}"]
     for key, label in MODES:
         v = modes.get(key)
         if v:
@@ -262,37 +283,123 @@ def fmt(player):
     return "   ".join(parts)
 
 
+def my_id(text):
+    """日志里服务器发给本机的消息第三项就是自己的 profile_id。"""
+    m = re.search(r'message=\[0,"\w+",(\d+),', text)
+    return m.group(1) if m else None
+
+
+# 窗口配色
+BG, CARD, ME_CARD, FG, MUTED, LINE = "#1b1e24", "#262a33", "#2f2a1c", "#e8e8e8", "#9aa1ad", "#3a404c"
+MEDAL_COLORS = {"金": "#f2c94c", "银": "#c9d1db", "铜": "#d08a4e"}
+GOOD, WARN, BAD, ACCENT = "#5cc87a", "#f0a04b", "#ef6b62", "#6cb4ff"
+FONT = "Microsoft YaHei UI"
+
+
 def run_gui():
     import tkinter as tk
 
     root = tk.Tk()
     root.title("炼狱队友")
     root.attributes("-topmost", True)
-    label = tk.Label(root, text="等待开局…", justify="left", anchor="w", font=("Microsoft YaHei", 11), padx=10, pady=8)
-    label.pack(fill="both", expand=True)
-    tk.Button(root, text="打开战绩表（浏览器）", command=lambda: webbrowser.open(pathlib.Path(HTML_PATH).as_uri())).pack(pady=(0, 8))
-    state = {"key": None, "rows": {}}
+    root.configure(bg=BG)
+    root.minsize(460, 120)
+
+    def lab(parent, text, size=10, color=FG, bold=False, bg=None, **pack):
+        w = tk.Label(parent, text=text, fg=color, bg=bg or parent["bg"],
+                     font=(FONT, size, "bold" if bold else "normal"), anchor="w", justify="left")
+        w.pack(**(pack or {"side": "left"}))
+        return w
+
+    header = tk.Frame(root, bg=BG, padx=12, pady=8)
+    header.pack(fill="x")
+    lab(header, "炼狱队友", 13, bold=True)
+    map_lbl = lab(header, "", 11, ACCENT, side="right")
+    mine_lbl = lab(root, "", 9, MUTED, padx=12, pady=(0, 6), fill="x")
+    body = tk.Frame(root, bg=BG, padx=10)
+    body.pack(fill="both", expand=True)
+    foot = tk.Frame(root, bg=BG, pady=8)
+    foot.pack(fill="x")
+    tk.Button(foot, text="打开战绩表", command=lambda: webbrowser.open(pathlib.Path(HTML_PATH).as_uri()),
+              bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG, relief="flat", bd=0,
+              font=(FONT, 9), padx=12, pady=3, cursor="hand2").pack()
+    state = {"key": None, "info": {}, "me": None}
+
+    def card(name, pid, civ, records):
+        is_me = pid == state["me"]
+        bg = ME_CARD if is_me else CARD
+        c = tk.Frame(body, bg=bg, padx=12, pady=8, highlightthickness=1, highlightbackground=LINE)
+        c.pack(fill="x", pady=4)
+        top = tk.Frame(c, bg=bg)
+        top.pack(fill="x")
+        lab(top, name, 12, MEDAL_COLORS["金"] if is_me else FG, bold=True)
+        lab(top, f"  {CIVS.get(civ, civ)}", 10, MUTED)
+        info = state["info"].get(pid, {})
+        p, coop = info.get("player"), info.get("coop")
+        if isinstance(p, dict):
+            lab(top, "你" if is_me else region(p), 9, MUTED, side="right")
+        if not info:
+            lab(c, "查询中…", 9, MUTED, fill="x")
+            return
+        # 第 1 行：场次胜率
+        row = tk.Frame(c, bg=bg)
+        row.pack(fill="x", pady=(4, 0))
+        if isinstance(p, dict):
+            modes = p.get("modes") or {}
+            for key, label in MODES:
+                v = modes.get(key)
+                text = f"{label} {v['games_count']}局 · 胜率{v['win_rate']:.0f}%" if v else f"{label} 无记录"
+                lab(row, text + "    ", 10, FG if v else MUTED)
+        else:
+            lab(row, f"aoe4world 查询失败：{p}", 9, BAD)
+        # 第 2 行：炼狱合作奖牌
+        row = tk.Frame(c, bg=bg)
+        row.pack(fill="x", pady=(2, 0))
+        if isinstance(coop, dict):
+            count, best = coop_info(coop)
+            if best is None:
+                lab(row, "没有任何合作记录 · 疑似新手", 10, BAD, bold=True)
+            else:
+                lab(row, "炼狱奖牌 ", 10, MUTED)
+                for n, k in count.items():
+                    lab(row, f"{n} {k}  ", 10, MEDAL_COLORS[n] if k else MUTED, bold=bool(k))
+                lab(row, f"/ {MAPS}图", 9, MUTED)
+                if best < TOP or count["金"] == 0:
+                    lab(row, f"   最高只到{DIFFS[best]}" if best < TOP else "   炼狱没拿过金牌", 10, WARN, bold=True)
+        else:
+            lab(row, f"官方统计查询失败：{coop}", 9, BAD)
+        # 第 3 行：和我的同局记录（只有本地记录）
+        if not is_me:
+            n, gold = with_me(records, pid)
+            row = tk.Frame(c, bg=bg)
+            row.pack(fill="x", pady=(2, 0))
+            if n:
+                rate = gold * 100 // n
+                lab(row, f"与你同局 {n} 次 · 金牌胜率 ", 10, ACCENT)
+                lab(row, f"{rate}%", 10, GOOD if rate >= 70 else WARN if rate >= 40 else BAD, bold=True)
+                lab(row, f"（{gold}/{n}）", 9, MUTED)
+            else:
+                lab(row, "第一次和你同局", 10, MUTED)
 
     def render(scenario, players):
         records = load_csv()
-        lines = [summary(records), f"地图：{scenario}"]
-        for name, pid, civ in players:
-            n = together(records, pid)
-            mates = f"  同局过 {n} 次" if n else ""
-            lines.append(f"{name}（{CIVS.get(civ, civ)}）{mates}\n    {state['rows'].get(pid, '查询中…')}")
-        label.config(text="\n".join(lines))
+        mine_lbl.config(text=summary(records).replace("本地记录：", "我的本地战绩  "))
+        map_lbl.config(text=map_name(scenario))
+        for w in body.winfo_children():
+            w.destroy()
+        for name, pid, civ in sorted(players, key=lambda p: p[1] != state["me"]):
+            card(name, pid, civ, records)
 
     def lookup(pid, scenario, players, key):
-        rows = []
-        for get, show in ((fetch, fmt), (fetch_relic, fmt_coop)):
+        info = {}
+        for k, get in (("player", fetch), ("coop", fetch_relic)):
             try:
-                rows.append(show(get(pid)))
-            except Exception as e:  # 网络或接口问题只影响这一行
-                rows.append(f"查询失败：{e}")
-        row = "\n    ".join(rows)
+                info[k] = get(pid)
+            except Exception as e:  # 网络或接口问题只影响这一项
+                info[k] = str(e)
         def done():
             if state["key"] == key:
-                state["rows"][pid] = row
+                state["info"][pid] = info
                 render(scenario, players)
         root.after(0, done)
 
@@ -300,20 +407,23 @@ def run_gui():
         try:
             with open(LOG, encoding="utf-8", errors="replace") as f:
                 text = f.read()
+            state["me"] = state["me"] or my_id(text)
             scenario, players = parse_match(text)
             try:
                 if save_new(parse_results(text)) or not os.path.exists(HTML_PATH):
                     write_html(load_csv())
                     if state["key"]:
-                        render(*state["last"])  # 刚记了新的一局，刷新顶部统计
+                        render(*state["last"])  # 刚记了新的一局，刷新统计
             except OSError as e:
-                label.config(text=f"写不进记录文件：{e}")
+                mine_lbl.config(text=f"写不进记录文件：{e}", fg=BAD)
         except OSError:
             scenario, players = None, []
-            label.config(text=f"找不到日志：{LOG}")
+            mine_lbl.config(text=f"找不到日志：{LOG}", fg=BAD)
+        if not state["key"] and not players:
+            mine_lbl.config(text=summary(load_csv()) + "    等待开局…")
         key = (scenario, tuple(p[1] for p in players))
         if players and key != state["key"]:
-            state["key"], state["rows"], state["last"] = key, {}, (scenario, players)
+            state["key"], state["info"], state["last"] = key, {}, (scenario, players)
             render(scenario, players)
             for _, pid, _ in players:
                 threading.Thread(target=lookup, args=(pid, scenario, players, key), daemon=True).start()
@@ -371,7 +481,14 @@ def self_test():
     with open(old_csv, encoding="utf-8-sig") as f:
         assert f.readline().strip().endswith(",APM")  # 旧表头被升级
     assert summary(rec) == "本地记录：1 局  金1 银0 铜0 其他0", summary(rec)
-    assert together(rec, 2002) == 1 and together(rec, 1001) == 0
+    assert with_me(rec, 2002) == (1, 1) and with_me(rec, 1001) == (0, 0)
+    # 只有“我这局胜且金牌”算赢：再加一局银牌胜、一局负
+    more = [dict(r, matchID=m, 奖牌=md, 结果=res) for m, md, res in (("888", "银", "胜"), ("999", "无", "负")) for r in rec]
+    assert with_me(rec + more, 2002) == (3, 1)
+    assert map_name("rogue_forest_coop") == "森林之主" and map_name("rogue_tughlaq_jungle_coop") == "雷鸣与号角"
+    assert map_name("xyz") == "xyz" and map_name(None) == ""
+    assert my_id('(I) [1]: message=[0,"PresenceMessage",523568,[[1]]]') == "523568" and my_id("") is None
+    assert coop_info({30007: 2702, 30015: 2100}) == ({"金": 1, "银": 1, "铜": 0}, 7) and coop_info({})[1] is None
     hp = path[:-4] + ".html"
     write_html(rec + [{"玩家": "<b>", "是我": "0", "结果": "负"}], hp)
     page = open(hp, encoding="utf-8").read()
