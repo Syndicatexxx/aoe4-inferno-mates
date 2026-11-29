@@ -46,9 +46,13 @@ HTML_PATH = CSV_PATH[:-4] + ".html"
 # 结算消息 GameResultNotificationMessage 里每个玩家的统计项（键名是游戏自己的）
 STATS = (("ekills", "击杀"), ("sqprod", "生产单位"), ("sqlost", "损失单位"), ("bprod", "建造建筑"),
          ("blost", "损失建筑"), ("upg", "科技"), ("abil", "技能次数"), ("totalcmds", "操作数"), ("inactperiod", "挂机秒数"))
-COLS = ["日期", "时间", "matchID", "地图", "难度", "玩家", "profile_id", "文明", "是我", "结果", "用时秒", "奖牌", "经验",
-        *(label for _, label in STATS), "APM"]
+AGES = ("2本", "3本", "4本")
+AGE_OF = {"dark_age": "2本", "feudal_age": "3本", "castle_age": "4本"}  # “从 X 升级完成” -> 到了几本
+AGE_DONE = re.compile(r"Age up complete from (dark_age|feudal_age|castle_age) for player id (\d+)")
+COLS = ["日期", "时间", "matchID", "地图", "难度", "玩家", "profile_id", "文明", "是我", "结果", "用时秒", "奖牌", *AGES,
+        "经验", *(label for _, label in STATS), "APM"]
 STAMP = re.compile(r"\[(\d\d:\d\d:\d\d)")
+CLOCK = re.compile(r"\[(\d\d):(\d\d):(\d\d)\.(\d+)\]")
 OUTCOME = re.compile(r"RNT_StatsUpdate: (\w+) notification, profileID (\d+)")
 
 
@@ -69,6 +73,53 @@ def parse_match(text):
     return scenario, players
 
 
+def clock(line):
+    m = CLOCK.search(line)
+    return int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + int(m[4]) / 1000 if m else None
+
+
+def track(ctx, line):
+    """按行更新：玩家槽位、开局时刻、暂停累计、各槽位升本时间（游戏内秒，已扣暂停）。
+    已用真实日志核对：扣暂停后的结束时刻与结算 gt 只差约 3 秒。"""
+    if "GAME -- Scenario:" in line:
+        ctx.update(slots={}, t0=None, paused=0, pause_at=None, ages={})
+    h = HUMAN.search(line)
+    if h:
+        ctx.setdefault("slots", {})[h.group(3)] = h.group(1)
+    if "GAME -- Starting mission" in line:
+        ctx.update(t0=clock(line), paused=0, pause_at=None, ages={})
+    if ctx.get("t0") is None:
+        return
+    t = clock(line)
+    if t is None:
+        return
+    if t < ctx["t0"]:
+        t += 86400  # 跨午夜
+    if "SimulationController::Pause 1" in line and ctx["pause_at"] is None:
+        ctx["pause_at"] = t
+    elif "SimulationController::Pause 0" in line and ctx["pause_at"] is not None:
+        ctx["paused"] += t - ctx["pause_at"]
+        ctx["pause_at"] = None
+    a = AGE_DONE.search(line)
+    if a:
+        ctx["ages"].setdefault(a.group(2), {}).setdefault(AGE_OF[a.group(1)], t - ctx["t0"] - ctx["paused"])
+
+
+def live_ages(text):
+    """当前（最近）一局每个玩家的升本时间 {profile_id: {"2本": 秒, ...}}。"""
+    start = text.rfind("GAME -- Scenario:")
+    if start < 0:
+        return {}
+    ctx = {}
+    for line in text[start:].splitlines():
+        track(ctx, line)
+    return {pid: ctx.get("ages", {}).get(slot, {}) for pid, slot in ctx.get("slots", {}).items()}
+
+
+def mmss(seconds):
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}" if seconds not in (None, "") else ""
+
+
 def medal(seconds):
     return next((n for sec, n in MEDALS if seconds >= sec), "无")
 
@@ -80,6 +131,7 @@ def parse_results(text):
     ctx = {"map": "", "dif": "", "names": {}, "civs": {}}
     rows, last = [], {}
     for line in text.splitlines():
+        track(ctx, line)
         if "GAME -- Scenario:" in line:
             ctx.update(map=line.rsplit("\\", 1)[-1].strip(), names={}, civs={})
         h = HUMAN.search(line)
@@ -108,6 +160,8 @@ def parse_results(text):
                        "文明": CIVS.get(ctx["civs"].get(pid, ""), ctx["civs"].get(pid, "")), "是我": int(pid == me), "结果": "",
                        "用时秒": stats.get("gt", 0), "奖牌": medal(stats.get("gt", 0)), "经验": p[8]}
                 row.update({label: stats.get(key, "") for key, label in STATS})
+                ages = ctx.get("ages", {}).get(ctx.get("slots", {}).get(pid), {})
+                row.update({a: mmss(ages.get(a)) for a in AGES})
                 row["APM"] = apm(row)
                 rows.append(row)
                 last[pid] = row
@@ -147,7 +201,11 @@ def save_new(rows, path=None):
     if old:
         with open(path, encoding="utf-8-sig", newline="") as f:
             header = next(csv.reader(f), [])
-    if old and header != COLS:  # 旧版表头（比如少了 APM 列）：整份按新表头重写
+    if old and header != COLS:  # 旧版表头（比如少了 APM、升本列）：整份按新表头重写
+        fresh = {(str(r["matchID"]), str(r["profile_id"])): r for r in rows}
+        for r in old:  # 日志里还在的局，顺手补上新列
+            f = fresh.get((r["matchID"], r["profile_id"]), {})
+            r.update({k: f[k] for k in COLS if not r.get(k) and f.get(k) not in (None, "")})
         with open(path, "w", encoding="utf-8-sig", newline="") as f:
             w = csv.DictWriter(f, fieldnames=COLS, extrasaction="ignore")
             w.writeheader()
@@ -164,7 +222,7 @@ def save_new(rows, path=None):
 
 
 # 网页里每个玩家一行只放各自的数据；同局/金牌胜率是按全部本地记录现算的，不存进 CSV
-PLAYER_COLS = ["玩家", "文明", "同局", "金牌胜率", *(label for _, label in STATS), "APM"]
+PLAYER_COLS = ["玩家", "文明", "同局", "金牌胜率", *AGES, *(label for _, label in STATS), "APM"]
 
 
 def write_html(records, path=None):
@@ -337,7 +395,7 @@ def run_gui():
     tk.Button(foot, text="打开战绩表", command=lambda: webbrowser.open(pathlib.Path(HTML_PATH).as_uri()),
               bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG, relief="flat", bd=0,
               font=(FONT, 9), padx=12, pady=3, cursor="hand2").pack()
-    state = {"key": None, "info": {}, "me": None}
+    state = {"key": None, "info": {}, "me": None, "ages": {}}
 
     def card(name, pid, civ, records):
         is_me = pid == state["me"]
@@ -382,6 +440,14 @@ def run_gui():
                     lab(row, f"   最高只到{DIFFS[best]}" if best < TOP else "   炼狱没拿过金牌", 10, WARN, bold=True)
         else:
             lab(row, f"官方统计查询失败：{coop}", 9, BAD)
+        # 升本时间（日志实时）
+        ages = state["ages"].get(pid, {})
+        row = tk.Frame(c, bg=bg)
+        row.pack(fill="x", pady=(2, 0))
+        for a in AGES:
+            lab(row, f"{a} ", 10, MUTED)
+            lab(row, mmss(ages[a]) if a in ages else "—", 10, FG if a in ages else MUTED, bold=a in ages)
+            lab(row, "    ", 10)
         # 第 3 行：和我的同局记录（只有本地记录）
         if not is_me:
             n, gold = with_me(records, pid)
@@ -423,6 +489,11 @@ def run_gui():
                 text = f.read()
             state["me"] = state["me"] or my_id(text)
             scenario, players = parse_match(text)
+            ages = live_ages(text)
+            if ages != state["ages"]:
+                state["ages"] = ages
+                if state["key"]:
+                    render(*state["last"])  # 有人升本了
             try:
                 if save_new(parse_results(text)) or not os.path.exists(HTML_PATH):
                     write_html(load_csv())
@@ -477,6 +548,19 @@ def self_test():
     log = "\n".join(["RelicCardinal started at 2026-11-29 14:41", sample, start, res,
                      "(I) [15:30:29.181] [1]: RNT_StatsUpdate: Win notification, profileID 1001, race =5",
                      "(I) [15:30:29.181] [1]: RNT_StatsUpdate: Loss notification, profileID 2002, race =6"])
+    timed = log.replace(start, start + "\n" + "\n".join([
+        "(I) [14:44:30.000] [1]: GAME -- Starting mission: x",
+        "(I) [14:45:00.000] [1]: GAME -- SimulationController::Pause 1",
+        "(I) [14:45:10.000] [1]: GAME -- SimulationController::Pause 0",
+        "(I) [14:45:40.500] [1]: Age up complete from dark_age for player id 0",
+        "(I) [14:45:41.000] [1]: Age up complete from dark_age for player id 1",
+        "(I) [14:50:30.000] [1]: Age up complete from feudal_age for player id 6",
+    ]))
+    la = live_ages(timed)  # AI 槽位(1)的升本不算到任何人头上
+    assert (la["1001"], la["2002"]) == ({"2本": 60.5}, {"3本": 350.0}), la
+    tr = parse_results(timed)
+    assert [(r["2本"], r["3本"], r["4本"]) for r in tr] == [("1:00", "", ""), ("", "5:50", "")], tr
+    assert live_ages("nothing") == {} and mmss(None) == "" and mmss(61) == "1:01"
     rows = parse_results(log)
     assert [(r["玩家"], r["奖牌"], r["结果"], r["击杀"], r["是我"]) for r in rows] == \
         [("PlayerA", "金", "胜", 3362, 1), ("队友 B", "铜", "负", 10, 0)], rows
@@ -510,7 +594,7 @@ def self_test():
     # 表头 1 行 + 2 局各 1 行局信息 + 3 个玩家行；不再有 地图/是我/经验 列
     assert "&lt;b&gt;" in page and page.count("<tr") == 6 and page.count('class="game"') == 2 and 'class="me"' in page
     assert not any(f"<th>{c}</th>" in page for c in ("地图", "是我", "经验", "profile_id", "matchID")), page
-    assert "<th>同局</th><th>金牌胜率</th>" in page and "<td>1</td><td>100%</td>" in page, page
+    assert "<th>同局</th><th>金牌胜率</th><th>2本</th>" in page and "<td>1</td><td>100%</td>" in page, page
     assert "45分14秒" in page and "金牌" in page
     assert medal(2100) == "银" and medal(1499) == "无"
     print("self-test ok")
