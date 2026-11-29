@@ -10,7 +10,7 @@
 
 ## 使用
 
-**exe 版（不用装 Python）**：到 [Releases](../../releases) 下载 `炼狱队友.zip`，整个解压后双击 `炼狱队友.exe`（`_internal` 文件夹要和 exe 放在一起）。
+**exe 版（不用装 Python）**：到 [Releases](../../releases) 下载 `aoe4-inferno-mates.zip`，整个解压后双击 `炼狱队友.exe`（`_internal` 文件夹要和 exe 放在一起）。
 没有数字签名，Windows 会提示“已保护你的电脑”：点「更多信息」→「仍要运行」。
 
 **Python 版**：装好 Python 3（python.org 版自带 tkinter），双击 `mates.pyw`。自检：`python mates.pyw --test`。
