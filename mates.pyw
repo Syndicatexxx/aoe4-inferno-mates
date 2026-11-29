@@ -4,12 +4,15 @@
 """
 import base64
 import csv
+import html
 import json
 import os
+import pathlib
 import re
 import sys
 import threading
 import urllib.request
+import webbrowser
 import zlib
 
 LOG = os.path.join(os.path.expanduser("~"), "Documents", "My Games", "Age of Empires IV", "warnings.log")
@@ -28,14 +31,23 @@ COUNTRIES = {  # 常见的写中文，其余显示两位国家代码
     "gb": "英国", "de": "德国", "fr": "法国", "es": "西班牙", "it": "意大利", "nl": "荷兰", "pl": "波兰",
     "ru": "俄罗斯", "ua": "乌克兰", "tr": "土耳其", "se": "瑞典", "au": "澳大利亚", "nz": "新西兰",
 }
+CIVS = {  # 日志里的文明键名 -> 游戏中文名（取自游戏 attrib\racebps 与简中语言包）
+    "abbasid": "黑衣大食王朝", "abbasid_ha_01": "阿尤布人", "byzantine": "拜占庭人", "byzantine_ha_mac": "马其顿王朝",
+    "chinese": "中国人", "chinese_ha_01": "朱子遗训", "english": "英格兰人", "french": "法兰西人",
+    "french_ha_01": "圣女贞德", "hre": "神圣罗马帝国", "hre_ha_01": "龙之骑士团", "japanese": "日本人",
+    "japanese_ha_sen": "战国大名", "jin_dynasty": "金朝", "lancaster": "兰开斯特王朝", "malian": "马里人",
+    "mongol": "蒙古人", "mongol_ha_gol": "金帐汗国", "ottoman": "奥斯曼人", "rus": "罗斯人", "scots": "苏格兰人",
+    "sultanate": "德里苏丹国", "sultanate_ha_tug": "图格鲁克王朝", "templar": "圣殿骑士团", "vikings": "维京人",
+}
 DIFFS = ("最易", "简单", "中等", "困难", "极难", "专家", "疯狂", "炼狱")
 MEDALS = ((2700, "金"), (2100, "银"), (1500, "铜"))  # 游戏奖牌列表：45/35/25 分钟
 CSV_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "战绩记录.csv")
+HTML_PATH = CSV_PATH[:-4] + ".html"
 # 结算消息 GameResultNotificationMessage 里每个玩家的统计项（键名是游戏自己的）
 STATS = (("ekills", "击杀"), ("sqprod", "生产单位"), ("sqlost", "损失单位"), ("bprod", "建造建筑"),
          ("blost", "损失建筑"), ("upg", "科技"), ("abil", "技能次数"), ("totalcmds", "操作数"), ("inactperiod", "挂机秒数"))
 COLS = ["日期", "时间", "matchID", "地图", "难度", "玩家", "profile_id", "文明", "是我", "结果", "用时秒", "奖牌", "经验",
-        *(label for _, label in STATS)]
+        *(label for _, label in STATS), "APM"]
 STAMP = re.compile(r"\[(\d\d:\d\d:\d\d)")
 OUTCOME = re.compile(r"RNT_StatsUpdate: (\w+) notification, profileID (\d+)")
 
@@ -93,9 +105,10 @@ def parse_results(text):
                 pid, stats = str(p[0]), dict(p[6])
                 row = {"日期": date, "时间": t.group(1) if t else "", "matchID": body[3], "地图": ctx["map"],
                        "难度": ctx["dif"], "玩家": ctx["names"].get(pid, ""), "profile_id": pid,
-                       "文明": ctx["civs"].get(pid, ""), "是我": int(pid == me), "结果": "",
+                       "文明": CIVS.get(ctx["civs"].get(pid, ""), ctx["civs"].get(pid, "")), "是我": int(pid == me), "结果": "",
                        "用时秒": stats.get("gt", 0), "奖牌": medal(stats.get("gt", 0)), "经验": p[8]}
                 row.update({label: stats.get(key, "") for key, label in STATS})
+                row["APM"] = apm(row)
                 rows.append(row)
                 last[pid] = row
         o = OUTCOME.search(line)
@@ -105,12 +118,24 @@ def parse_results(text):
     return rows
 
 
+def apm(row):
+    """整局平均每分钟操作数 = 操作数 / (用时秒 / 60)。"""
+    try:
+        return round(int(row["操作数"]) * 60 / int(row["用时秒"]))
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return ""
+
+
 def load_csv(path=None):
     try:
         with open(path or CSV_PATH, encoding="utf-8-sig", newline="") as f:
-            return list(csv.DictReader(f))
+            rows = list(csv.DictReader(f))
     except OSError:
         return []
+    for r in rows:  # 旧版文件没有 APM 列，读的时候补算
+        if not r.get("APM"):
+            r["APM"] = apm(r)
+    return rows
 
 
 def save_new(rows, path=None):
@@ -119,6 +144,15 @@ def save_new(rows, path=None):
     old = load_csv(path)
     seen = {(r["matchID"], r["profile_id"]) for r in old}
     new = [r for r in rows if (str(r["matchID"]), str(r["profile_id"])) not in seen and r["结果"]]
+    if old:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            header = next(csv.reader(f), [])
+    if old and header != COLS:  # 旧版表头（比如少了 APM 列）：整份按新表头重写
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=COLS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(old + new)
+        return len(new)
     if new:
         # 新文件写 BOM，Excel 打开中文不乱码
         with open(path, "a", encoding="utf-8" if old else "utf-8-sig", newline="") as f:
@@ -127,6 +161,48 @@ def save_new(rows, path=None):
                 w.writeheader()
             w.writerows(new)
     return len(new)
+
+
+PLAYER_COLS = ["玩家", "文明", *(label for _, label in STATS), "APM"]  # 网页里每个玩家一行只放各自的数据
+
+
+def write_html(records, path=None):
+    """把记录写成浏览器能直接打开的网页：每局一块（局信息一行 + 每个玩家一行），最新的局在最上面。"""
+    games = {}
+    for r in records:
+        games.setdefault(r.get("matchID"), []).append(r)
+    esc = lambda v: html.escape(str(v if v is not None else ""))
+    head = "".join(f"<th>{esc(c)}</th>" for c in PLAYER_COLS)
+    blocks = []
+    for rows in reversed(list(games.values())):
+        rows.sort(key=lambda r: str(r.get("是我")) != "1")  # 自己排第一
+        g = rows[0]
+        try:
+            t = int(g.get("用时秒") or 0)
+            dur = f"{t // 60}分{t % 60:02d}秒"
+        except ValueError:
+            dur = ""
+        result = g.get("结果", "")
+        info = " · ".join(x for x in (f"{esc(g.get('日期'))} {esc(str(g.get('时间', ''))[:5])}", esc(g.get("难度")),
+                                      f'<b class="{"win" if result == "胜" else "lose"}">{esc(result)}</b>',
+                                      f"{esc(g.get('奖牌'))}牌" if g.get("奖牌") not in ("", "无", None) else "",
+                                      dur) if x)
+        players = "".join(
+            "<tr{}>{}</tr>".format(' class="me"' if str(r.get("是我")) == "1" else "",
+                                   "".join(f"<td>{esc(r.get(c, ''))}</td>" for c in PLAYER_COLS))
+            for r in rows)
+        blocks.append(f'<tbody><tr class="game"><td colspan="{len(PLAYER_COLS)}">{info}</td></tr>{players}</tbody>')
+    page = f"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>炼狱战绩记录</title>
+<style>body{{font-family:"Microsoft YaHei",sans-serif;margin:16px;color:#222}}
+table{{border-collapse:collapse;font-size:14px}}th,td{{padding:4px 10px;white-space:nowrap;text-align:right}}
+td:nth-child(-n+2),th:nth-child(-n+2){{text-align:left}}
+th{{background:#eee;position:sticky;top:0;border-bottom:1px solid #ccc}}
+tr.game td{{text-align:left;background:#f3f5f8;font-weight:600;padding-top:14px;border-top:2px solid #9aa4b2}}
+tr.me{{background:#fff7d6}}b.win{{color:#1a7f37}}b.lose{{color:#c0392b}}</style>
+<h2>炼狱战绩记录</h2><p>{esc(summary(records))}（黄色行是你自己）</p>
+<table><thead><tr>{head}</tr></thead>{"".join(blocks)}</table></html>"""
+    with open(path or HTML_PATH, "w", encoding="utf-8") as f:
+        f.write(page)
 
 
 def summary(records):
@@ -194,6 +270,7 @@ def run_gui():
     root.attributes("-topmost", True)
     label = tk.Label(root, text="等待开局…", justify="left", anchor="w", font=("Microsoft YaHei", 11), padx=10, pady=8)
     label.pack(fill="both", expand=True)
+    tk.Button(root, text="打开战绩表（浏览器）", command=lambda: webbrowser.open(pathlib.Path(HTML_PATH).as_uri())).pack(pady=(0, 8))
     state = {"key": None, "rows": {}}
 
     def render(scenario, players):
@@ -202,7 +279,7 @@ def run_gui():
         for name, pid, civ in players:
             n = together(records, pid)
             mates = f"  同局过 {n} 次" if n else ""
-            lines.append(f"{name}（{civ}）{mates}\n    {state['rows'].get(pid, '查询中…')}")
+            lines.append(f"{name}（{CIVS.get(civ, civ)}）{mates}\n    {state['rows'].get(pid, '查询中…')}")
         label.config(text="\n".join(lines))
 
     def lookup(pid, scenario, players, key):
@@ -225,8 +302,10 @@ def run_gui():
                 text = f.read()
             scenario, players = parse_match(text)
             try:
-                if save_new(parse_results(text)) and state["key"]:
-                    render(*state["last"])  # 刚记了新的一局，刷新顶部统计
+                if save_new(parse_results(text)) or not os.path.exists(HTML_PATH):
+                    write_html(load_csv())
+                    if state["key"]:
+                        render(*state["last"])  # 刚记了新的一局，刷新顶部统计
             except OSError as e:
                 label.config(text=f"写不进记录文件：{e}")
         except OSError:
@@ -278,12 +357,28 @@ def self_test():
     assert [(r["玩家"], r["奖牌"], r["结果"], r["击杀"], r["是我"]) for r in rows] == \
         [("PlayerA", "金", "胜", 3362, 1), ("队友 B", "铜", "负", 10, 0)], rows
     assert rows[0]["难度"] == "炼狱", rows[0]
+    assert (rows[0]["文明"], rows[1]["文明"]) == ("圣女贞德", "奥斯曼人"), rows
     assert rows[0]["地图"] == "rogue_forest_coop" and rows[0]["日期"] == "2026-11-29" and rows[0]["时间"] == "15:30:29"
     path = os.path.join(tempfile.mkdtemp(), "t.csv")
     assert save_new(rows, path) == 2 and save_new(rows, path) == 0  # 重复扫描不重复记
     rec = load_csv(path)
+    assert rec[0]["APM"] == "", rec[0]  # 测试数据没有操作数
+    assert apm({"操作数": "2959", "用时秒": "2714"}) == 65 and apm({"操作数": "", "用时秒": "0"}) == ""
+    old_csv = os.path.join(os.path.dirname(path), "old.csv")
+    with open(old_csv, "w", encoding="utf-8-sig", newline="") as f:
+        f.write("matchID,profile_id,是我,结果,用时秒,操作数\n1,1001,1,胜,2700,2700\n")
+    assert save_new([], old_csv) == 0 and load_csv(old_csv)[0]["APM"] == "60"
+    with open(old_csv, encoding="utf-8-sig") as f:
+        assert f.readline().strip().endswith(",APM")  # 旧表头被升级
     assert summary(rec) == "本地记录：1 局  金1 银0 铜0 其他0", summary(rec)
     assert together(rec, 2002) == 1 and together(rec, 1001) == 0
+    hp = path[:-4] + ".html"
+    write_html(rec + [{"玩家": "<b>", "是我": "0", "结果": "负"}], hp)
+    page = open(hp, encoding="utf-8").read()
+    # 表头 1 行 + 2 局各 1 行局信息 + 3 个玩家行；不再有 地图/是我/经验 列
+    assert "&lt;b&gt;" in page and page.count("<tr") == 6 and page.count('class="game"') == 2 and 'class="me"' in page
+    assert not any(f"<th>{c}</th>" in page for c in ("地图", "是我", "经验", "profile_id", "matchID")), page
+    assert "45分14秒" in page and "金牌" in page
     assert medal(2100) == "银" and medal(1499) == "无"
     print("self-test ok")
 
