@@ -163,7 +163,8 @@ def save_new(rows, path=None):
     return len(new)
 
 
-PLAYER_COLS = ["玩家", "文明", *(label for _, label in STATS), "APM"]  # 网页里每个玩家一行只放各自的数据
+# 网页里每个玩家一行只放各自的数据；同局/金牌胜率是按全部本地记录现算的，不存进 CSV
+PLAYER_COLS = ["玩家", "文明", "同局", "金牌胜率", *(label for _, label in STATS), "APM"]
 
 
 def write_html(records, path=None):
@@ -174,7 +175,14 @@ def write_html(records, path=None):
     esc = lambda v: html.escape(str(v if v is not None else ""))
     head = "".join(f"<th>{esc(c)}</th>" for c in PLAYER_COLS)
     blocks = []
+    mates = {}
+    for r in records:
+        pid = r.get("profile_id")
+        if pid not in mates:
+            n, gold = with_me(records, pid) if str(r.get("是我")) != "1" else (0, 0)
+            mates[pid] = {"同局": n or "—", "金牌胜率": f"{gold * 100 // n}%" if n else "—"}
     for rows in reversed(list(games.values())):
+        rows = [dict(r, **mates[r.get("profile_id")]) for r in rows]
         rows.sort(key=lambda r: str(r.get("是我")) != "1")  # 自己排第一
         g = rows[0]
         try:
@@ -217,8 +225,9 @@ def summary(records):
 
 def with_me(records, pid):
     """本地记录里这个玩家和我同局几次、其中几次金牌胜（只有“胜且金牌”算赢）。"""
-    mine = {r["matchID"]: r for r in records if str(r["是我"]) == "1"}
-    games = {r["matchID"] for r in records if r["profile_id"] == str(pid) and r["matchID"] in mine and str(r["是我"]) != "1"}
+    mine = {r.get("matchID"): r for r in records if str(r.get("是我")) == "1"}
+    games = {r.get("matchID") for r in records
+             if r.get("profile_id") == str(pid) and r.get("matchID") in mine and str(r.get("是我")) != "1"}
     gold = sum(mine[m]["结果"] == "胜" and mine[m]["奖牌"] == "金" for m in games)
     return len(games), gold
 
@@ -495,6 +504,7 @@ def self_test():
     # 表头 1 行 + 2 局各 1 行局信息 + 3 个玩家行；不再有 地图/是我/经验 列
     assert "&lt;b&gt;" in page and page.count("<tr") == 6 and page.count('class="game"') == 2 and 'class="me"' in page
     assert not any(f"<th>{c}</th>" in page for c in ("地图", "是我", "经验", "profile_id", "matchID")), page
+    assert "<th>同局</th><th>金牌胜率</th>" in page and "<td>1</td><td>100%</td>" in page, page
     assert "45分14秒" in page and "金牌" in page
     assert medal(2100) == "银" and medal(1499) == "无"
     print("self-test ok")
