@@ -510,13 +510,14 @@ def run_gui():
             lab(row, f"{a} ", 10, MUTED)
             lab(row, mmss(ages[a]) if a in ages else "—", 10, FG if a in ages else MUTED, bold=a in ages)
             lab(row, "    ", 10)
-        if is_me:  # 右边：我用这个文明的历史平均
-            games, avg = civ_ages(records, CIVS.get(civ, civ))
-            if games:
-                text = " / ".join(mmss(avg[a]) or "—" for a in AGES)
-                lab(row, f"本文明平均 {text}（{len(games)}局）", 9, ACCENT, side="right")
-            else:
-                lab(row, "本文明还没有记录", 9, MUTED, side="right")
+        # 右边：我自己用这个文明（自己的或队友的）的历史平均，拿来对比
+        games, avg = civ_ages(records, CIVS.get(civ, civ))
+        who = "本文明" if is_me else "我玩此文明"
+        if games:
+            text = " / ".join(mmss(avg[a]) or "—" for a in AGES)
+            lab(row, f"{who}平均 {text}（{len(games)}局）", 9, ACCENT, side="right")
+        else:
+            lab(row, f"{who}还没有记录", 9, MUTED, side="right")
         # 第 3 行：和我的同局记录（只有本地记录）
         if not is_me:
             n, gold = with_me(records, pid)
