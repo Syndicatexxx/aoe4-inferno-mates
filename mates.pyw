@@ -271,6 +271,57 @@ tr.me{{background:#fff7d6}}b.win{{color:#1a7f37}}b.lose{{color:#c0392b}}</style>
         f.write(page)
 
 
+CIV_HTML_PATH = CSV_PATH[:-4] + "_文明升本.html"
+
+
+def secs(text):
+    """"m:ss" -> 秒；空或格式不对返回 None。"""
+    try:
+        m, s = str(text).split(":")
+        return int(m) * 60 + int(s)
+    except ValueError:
+        return None
+
+
+def civ_ages(records, civ):
+    """我用这个文明（中文名）的每局记录（新的在前）和各本平均秒数 {"2本": 秒或 None}。"""
+    mine = [r for r in records if str(r.get("是我")) == "1" and r.get("文明") == civ]
+    avg = {}
+    for a in AGES:
+        vals = [v for v in (secs(r.get(a)) for r in mine) if v is not None]
+        avg[a] = sum(vals) / len(vals) if vals else None
+    return mine[::-1], avg
+
+
+def write_civ_html(records, first=None, path=None):
+    """每个文明一块：最上面一行是平均，下面是每局的升本时间；first（当前文明）排最前。"""
+    civs = {}
+    for r in records:
+        if str(r.get("是我")) == "1" and r.get("文明"):
+            civs[r["文明"]] = civs.get(r["文明"], 0) + 1
+    order = sorted(civs, key=lambda c: (c != first, -civs[c]))
+    esc = lambda v: html.escape(str(v if v is not None else ""))
+    cols = ["日期", "时间", "难度", "结果", "奖牌", *AGES]
+    blocks = []
+    for civ in order:
+        games, avg = civ_ages(records, civ)
+        avg_row = '<tr class="avg"><td colspan="5">平均</td>' + "".join(f"<td>{mmss(avg[a]) or '—'}</td>" for a in AGES) + "</tr>"
+        rows = "".join("<tr>" + "".join(f"<td>{esc(str(g.get(c, ''))[:5] if c == '时间' else g.get(c, ''))}</td>" for c in cols) + "</tr>"
+                       for g in games)
+        tag = ' <span class="now">当前文明</span>' if civ == first else ""
+        blocks.append(f'<h3>{esc(civ)}{tag} <small>{len(games)} 局</small></h3><table><thead><tr>'
+                      + "".join(f"<th>{c}</th>" for c in cols) + f"</tr></thead><tbody>{avg_row}{rows}</tbody></table>")
+    page = f"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>文明升本时间</title>
+<style>body{{font-family:"Microsoft YaHei",sans-serif;margin:16px;color:#222}}h3{{margin:22px 0 6px}}small{{color:#888;font-weight:normal}}
+.now{{font-size:12px;background:#f2c94c;color:#222;border-radius:4px;padding:1px 6px;vertical-align:middle}}
+table{{border-collapse:collapse;font-size:14px}}th,td{{padding:4px 12px;white-space:nowrap;text-align:right;border-bottom:1px solid #eee}}
+th:nth-child(-n+5),td:nth-child(-n+5){{text-align:left}}th{{background:#eee}}tr.avg td{{background:#fff7d6;font-weight:700}}</style>
+<h2>我的文明升本时间</h2><p>只统计你自己的局；时间是游戏内时间（已扣暂停）。</p>
+{"".join(blocks) or "<p>还没有记录。</p>"}</html>"""
+    with open(path or CIV_HTML_PATH, "w", encoding="utf-8") as f:
+        f.write(page)
+
+
 def summary(records):
     """我自己的本地战绩：总局数、各奖牌、其他（负或未知）。"""
     mine = [r for r in records if str(r["是我"]) == "1"]
@@ -392,10 +443,21 @@ def run_gui():
     body.pack(fill="both", expand=True)
     foot = tk.Frame(root, bg=BG, pady=8)
     foot.pack(fill="x")
-    tk.Button(foot, text="打开战绩表", command=lambda: webbrowser.open(pathlib.Path(HTML_PATH).as_uri()),
-              bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG, relief="flat", bd=0,
-              font=(FONT, 9), padx=12, pady=3, cursor="hand2").pack()
     state = {"key": None, "info": {}, "me": None, "ages": {}}
+
+    def my_civ():
+        players = state.get("last", (None, []))[1]
+        return next((CIVS.get(c, c) for _, pid, c in players if pid == state["me"]), None)
+
+    def open_civ_page():
+        write_civ_html(load_csv(), first=my_civ())
+        webbrowser.open(pathlib.Path(CIV_HTML_PATH).as_uri())
+
+    btns = tk.Frame(foot, bg=BG)
+    btns.pack()
+    for text, cmd in (("打开战绩表", lambda: webbrowser.open(pathlib.Path(HTML_PATH).as_uri())), ("文明升本", open_civ_page)):
+        tk.Button(btns, text=text, command=cmd, bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG,
+                  relief="flat", bd=0, font=(FONT, 9), padx=12, pady=3, cursor="hand2").pack(side="left", padx=4)
 
     def card(name, pid, civ, records):
         is_me = pid == state["me"]
@@ -448,6 +510,13 @@ def run_gui():
             lab(row, f"{a} ", 10, MUTED)
             lab(row, mmss(ages[a]) if a in ages else "—", 10, FG if a in ages else MUTED, bold=a in ages)
             lab(row, "    ", 10)
+        if is_me:  # 右边：我用这个文明的历史平均
+            games, avg = civ_ages(records, CIVS.get(civ, civ))
+            if games:
+                text = " / ".join(mmss(avg[a]) or "—" for a in AGES)
+                lab(row, f"本文明平均 {text}（{len(games)}局）", 9, ACCENT, side="right")
+            else:
+                lab(row, "本文明还没有记录", 9, MUTED, side="right")
         # 第 3 行：和我的同局记录（只有本地记录）
         if not is_me:
             n, gold = with_me(records, pid)
@@ -597,6 +666,17 @@ def self_test():
     assert "<th>同局</th><th>金牌胜率</th><th>2本</th>" in page and "<td>1</td><td>100%</td>" in page, page
     assert "45分14秒" in page and "金牌" in page
     assert medal(2100) == "银" and medal(1499) == "无"
+    # 文明平均升本：只算我自己的、同文明的；空值不参与平均
+    civ_rec = [{"是我": "1", "文明": "金朝", "日期": "d1", "2本": "1:00", "3本": "3:00", "4本": ""},
+               {"是我": "1", "文明": "金朝", "日期": "d2", "2本": "2:00", "3本": "", "4本": ""},
+               {"是我": "0", "文明": "金朝", "2本": "9:00"}, {"是我": "1", "文明": "英格兰人", "2本": "0:30"}]
+    games, avg = civ_ages(civ_rec, "金朝")
+    assert [g["日期"] for g in games] == ["d2", "d1"] and avg == {"2本": 90, "3本": 180, "4本": None}, (games, avg)
+    assert secs("6:31") == 391 and secs("") is None and secs(None) is None
+    cp = path[:-4] + "_civ.html"
+    write_civ_html(civ_rec, first="英格兰人", path=cp)
+    cpage = open(cp, encoding="utf-8").read()
+    assert cpage.index("英格兰人") < cpage.index("金朝") and "当前文明" in cpage and "1:30" in cpage, cpage
     print("self-test ok")
 
 
