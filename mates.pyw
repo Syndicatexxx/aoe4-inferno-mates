@@ -647,70 +647,50 @@ def _avg_apm(rows):
     return round(sum(vals) / len(vals)) if vals else None
 
 
+def _kd_ratio(rows):
+    """战损比 K/D = 总击杀 / 总损失单位。"""
+    kills, lost = 0.0, 0.0
+    for r in rows:
+        k, l = _num(r.get("击杀")), _num(r.get("损失单位"))
+        if k is not None and l is not None:
+            kills += k
+            lost += l
+    return round(kills / lost, 2) if lost > 0 else None
+
+
 def my_profile(records):
-    """统计本地记录里我自己的历史均APM与对队友击杀比（我的总击杀 / 同局队友总击杀）。"""
-    mine = {r.get("matchID"): r for r in records if str(r.get("是我")) == "1"}
-    my_kills, mate_kills = 0.0, 0.0
-    for r in records:
-        mid = r.get("matchID")
-        if mid in mine and str(r.get("是我")) != "1":
-            yk, mk = _num(mine[mid].get("击杀")), _num(r.get("击杀"))
-            if yk is not None and mk is not None:
-                my_kills += yk
-                mate_kills += mk
-    return {
-        "apm": _avg_apm(list(mine.values())),
-        "kill_ratio": round(my_kills / mate_kills, 2) if mate_kills > 0 else None,
-    }
+    """统计本地记录里我自己的历史均APM与战损比（总击杀 / 总损失单位）。"""
+    mine = [r for r in records if str(r.get("是我")) == "1"]
+    return {"apm": _avg_apm(mine), "kd": _kd_ratio(mine)}
 
 
 def mate_profile(records, pid):
-    """统计本地记录里老队友的同局历史均APM与击杀比。"""
-    mine = {r.get("matchID"): r for r in records if str(r.get("是我")) == "1"}
-    mate_rows, mate_kills, my_kills = [], 0.0, 0.0
-    for r in records:
-        mid = r.get("matchID")
-        if str(r.get("profile_id")) == str(pid) and mid in mine and str(r.get("是我")) != "1":
-            mate_rows.append(r)
-            mk, yk = _num(r.get("击杀")), _num(mine[mid].get("击杀"))
-            if mk is not None and yk is not None:
-                mate_kills += mk
-                my_kills += yk
-    return {
-        "apm": _avg_apm(mate_rows),
-        "kill_ratio": round(mate_kills / my_kills, 2) if my_kills > 0 else None,
-    }
+    """统计本地记录里老队友的同局历史均APM与战损比。"""
+    mine = {r.get("matchID") for r in records if str(r.get("是我")) == "1"}
+    mate_rows = [r for r in records if str(r.get("profile_id")) == str(pid) and r.get("matchID") in mine and str(r.get("是我")) != "1"]
+    return {"apm": _avg_apm(mate_rows), "kd": _kd_ratio(mate_rows)}
 
 
 def my_profile_with(records, pid):
-    """统计与指定队友同局的那些局里，我自己的历史均APM与击杀比（我的总击杀 / 该队友总击杀）。"""
+    """统计与指定队友同局的那些局里，我自己的历史均APM与战损比。"""
     mine = {r.get("matchID"): r for r in records if str(r.get("是我")) == "1"}
-    mids, my_kills, mate_kills = set(), 0.0, 0.0
-    for r in records:
-        mid = r.get("matchID")
-        if str(r.get("profile_id")) == str(pid) and mid in mine and str(r.get("是我")) != "1":
-            mids.add(mid)
-            yk, mk = _num(mine[mid].get("击杀")), _num(r.get("击杀"))
-            if yk is not None and mk is not None:
-                my_kills += yk
-                mate_kills += mk
-    return {
-        "apm": _avg_apm([mine[m] for m in mids]),
-        "kill_ratio": round(my_kills / mate_kills, 2) if mate_kills > 0 else None,
-    }
+    mids = {r.get("matchID") for r in records
+            if str(r.get("profile_id")) == str(pid) and r.get("matchID") in mine and str(r.get("是我")) != "1"}
+    rows = [mine[m] for m in mids]
+    return {"apm": _avg_apm(rows), "kd": _kd_ratio(rows)}
 
 
 def fmt_mate_profile(prof):
     parts = []
     if prof.get("apm") is not None:
         parts.append(f"均APM {prof['apm']}")
-    if prof.get("kill_ratio") is not None:
-        parts.append(f"击杀比 {prof['kill_ratio']:.2f}x")
+    if prof.get("kd") is not None:
+        parts.append(f"战损比 {prof['kd']:.2f}")
     return " · ".join(parts)
 
 
-def fmt_match_row(row, my_row=None):
-    """格式化单局具体数据：APM、击杀、挂机秒数（若提供 my_row，则附带本局击杀比）。"""
+def fmt_match_row(row):
+    """格式化单局具体数据：APM、击杀、挂机秒数、战损比（击杀 / 损失单位）。"""
     parts = []
     if row.get("APM") not in (None, ""):
         parts.append(f"APM {row['APM']}")
@@ -718,10 +698,9 @@ def fmt_match_row(row, my_row=None):
         parts.append(f"击杀 {row['击杀']}")
     if row.get("挂机秒数") not in (None, ""):
         parts.append(f"挂机 {row['挂机秒数']}s")
-    if my_row is not None:
-        mk, yk = _num(row.get("击杀")), _num(my_row.get("击杀"))
-        if mk is not None and yk and yk > 0:
-            parts.append(f"击杀比 {mk / yk:.2f}x")
+    kd = _kd_ratio([row])
+    if kd is not None:
+        parts.append(f"战损比 {kd:.2f}")
     return " · ".join(parts)
 
 
@@ -1018,14 +997,12 @@ def run_gui():
             lab(row, f"{who}平均 {text}（{len(games)}局）", 9, ACCENT, side="right")
         else:
             lab(row, f"{who}还没有记录", 9, MUTED, side="right")
-        # 自己卡片：已结算显示本局具体数据（APM/击杀/挂机/击杀比），未结算显示历史均APM与击杀比
+        # 自己卡片：已结算显示本局具体数据（APM/击杀/挂机/战损比），未结算显示历史均APM与战损比
         if is_me:
             cur_me = state["match_rows"].get(pid)
-            other_rows = [r for k, r in state["match_rows"].items() if k != pid]
             my_hist = fmt_mate_profile(my_profile(records))
             if cur_me:
-                other_ref = {"击杀": sum(_num(r.get("击杀")) or 0 for r in other_rows)} if other_rows else None
-                cur_text = fmt_match_row(cur_me, other_ref)
+                cur_text = fmt_match_row(cur_me)
                 if cur_text:
                     mrow = tk.Frame(c, bg=bg)
                     mrow.pack(fill="x", pady=(2, 0))
@@ -1063,13 +1040,13 @@ def run_gui():
             cur_mate = state["match_rows"].get(pid)
             cur_me = state["match_rows"].get(state["me"])
             if cur_mate:
-                m_text = fmt_match_row(cur_mate, cur_me)
+                m_text = fmt_match_row(cur_mate)
                 if m_text:
                     prow = tk.Frame(c, bg=bg)
                     prow.pack(fill="x", pady=(1, 0))
                     lab(prow, f"本局队友：{m_text}", 9, FG)
                 if cur_me:
-                    y_text = fmt_match_row(cur_me, cur_mate)
+                    y_text = fmt_match_row(cur_me)
                     if y_text:
                         mrow = tk.Frame(c, bg=bg)
                         mrow.pack(fill="x", pady=(1, 0))
@@ -1360,20 +1337,20 @@ def self_test():
     assert "其他游戏" in exit_steam_hint(ex_d["2002"], st_other, st_aoe4)
     assert "真断网" in exit_steam_hint(ex_d["2002"], st_off, st_aoe4)
     assert exit_steam_hint(ex_d["2002"], st_priv, st_priv) == ""
-    # 老队友画像（只留均APM和击杀比）、本局具体数据、各图金牌率与战绩表逃跑列
+    # 老队友画像（只留均APM和战损比）、本局具体数据、各图金牌率与战绩表逃跑列
     prof_rec = [
-        {"matchID": "m1", "地图": "rogue_forest_coop", "profile_id": "1001", "是我": "1", "结果": "胜", "奖牌": "金", "击杀": "1000", "APM": "100", "挂机秒数": "10"},
-        {"matchID": "m1", "地图": "rogue_forest_coop", "profile_id": "2002", "是我": "0", "结果": "胜", "奖牌": "金", "击杀": "1200", "APM": "120", "挂机秒数": "20"},
-        {"matchID": "m2", "地图": "rogue_forest_coop", "profile_id": "1001", "是我": "1", "结果": "负", "奖牌": "银", "击杀": "500", "APM": "90", "挂机秒数": "15"},
-        {"matchID": "m2", "地图": "rogue_forest_coop", "profile_id": "2002", "是我": "0", "结果": "负", "奖牌": "银", "击杀": "300", "APM": "80", "挂机秒数": "40"},
+        {"matchID": "m1", "地图": "rogue_forest_coop", "profile_id": "1001", "是我": "1", "结果": "胜", "奖牌": "金", "击杀": "1000", "损失单位": "500", "APM": "100", "挂机秒数": "10"},
+        {"matchID": "m1", "地图": "rogue_forest_coop", "profile_id": "2002", "是我": "0", "结果": "胜", "奖牌": "金", "击杀": "1200", "损失单位": "800", "APM": "120", "挂机秒数": "20"},
+        {"matchID": "m2", "地图": "rogue_forest_coop", "profile_id": "1001", "是我": "1", "结果": "负", "奖牌": "银", "击杀": "500", "损失单位": "250", "APM": "90", "挂机秒数": "15"},
+        {"matchID": "m2", "地图": "rogue_forest_coop", "profile_id": "2002", "是我": "0", "结果": "负", "奖牌": "银", "击杀": "300", "损失单位": "200", "APM": "80", "挂机秒数": "40"},
     ]
     mp = mate_profile(prof_rec, "2002")
-    assert mp == {"apm": 100, "kill_ratio": 1.0}, mp
-    assert fmt_mate_profile(mp) == "均APM 100 · 击杀比 1.00x"
+    assert mp == {"apm": 100, "kd": 1.5}, mp
+    assert fmt_mate_profile(mp) == "均APM 100 · 战损比 1.50"
     myp = my_profile(prof_rec)
-    assert myp == {"apm": 95, "kill_ratio": 1.0}, myp
+    assert myp == {"apm": 95, "kd": 2.0}, myp
     assert my_profile_with(prof_rec, "2002") == myp
-    assert fmt_match_row({"APM": 107, "击杀": 2090, "挂机秒数": 29}, {"击杀": 4177}) == "APM 107 · 击杀 2090 · 挂机 29s · 击杀比 0.50x"
+    assert fmt_match_row({"APM": 90, "击杀": 2065, "损失单位": 1234, "挂机秒数": 30}) == "APM 90 · 击杀 2065 · 挂机 30s · 战损比 1.67"
     assert set(current_match_rows(log)) == {"1001", "2002"} and current_match_rows(pre_match) == {}
     assert map_stats(prof_rec) == [("森林之主", 2, 1)], map_stats(prof_rec)
     ep_html = os.path.join(os.path.dirname(path), "esc.json")
