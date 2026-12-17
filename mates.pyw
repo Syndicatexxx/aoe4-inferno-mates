@@ -11,8 +11,10 @@ import pathlib
 import re
 import sys
 import threading
+import urllib.error
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 import zlib
 
 LOG = os.path.join(os.path.expanduser("~"), "Documents", "My Games", "Age of Empires IV", "warnings.log")
@@ -43,6 +45,7 @@ DIFFS = ("最易", "简单", "中等", "困难", "极难", "专家", "疯狂", "
 MEDALS = ((2700, "金"), (2100, "银"), (1500, "铜"))  # 游戏奖牌列表：45/35/25 分钟
 CSV_PATH = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "战绩记录.csv")
 HTML_PATH = CSV_PATH[:-4] + ".html"
+ESCAPE_PATH = os.path.join(os.path.dirname(CSV_PATH), "逃跑记录.json")
 # 结算消息 GameResultNotificationMessage 里每个玩家的统计项（键名是游戏自己的）
 STATS = (("ekills", "击杀"), ("sqprod", "生产单位"), ("sqlost", "损失单位"), ("bprod", "建造建筑"),
          ("blost", "损失建筑"), ("upg", "科技"), ("abil", "技能次数"), ("totalcmds", "操作数"), ("inactperiod", "挂机秒数"))
@@ -54,6 +57,18 @@ COLS = ["日期", "时间", "matchID", "地图", "难度", "玩家", "profile_id
 STAMP = re.compile(r"\[(\d\d:\d\d:\d\d)")
 CLOCK = re.compile(r"\[(\d\d):(\d\d):(\d\d)\.(\d+)\]")
 OUTCOME = re.compile(r"RNT_StatsUpdate: (\w+) notification, profileID (\d+)")
+STEAM_XML = "https://steamcommunity.com/profiles/{}/?xml=1"
+STEAM_MINI = "https://steamcommunity.com/miniprofile/{}"
+STEAM_PROFILE = "https://steamcommunity.com/profiles/{}/"
+STEAM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+STEAM_ID64_BASE = 76561197960265728
+PLAYFAB_PAIR = re.compile(r"AddRLinkIDPlayFabIDPair called for RLinkID (\d+), PlayFabID ([0-9A-Fa-f]+)")
+PLAYFAB_STEAM = re.compile(r"Received Platform Account ID from ([0-9A-Fa-f]+) : (\d{17})\b")
+MATCH_STEAM = re.compile(r"Match Started - \[(\d+) /steam/(\d{17})\]")
+PLAYFAB_ERASE = re.compile(r"ErasePairWithPlayFabID called for PlayFabID ([0-9A-Fa-f]+)")
+PLAYFAB_REASON = re.compile(r"\[PlayFab\] Reason:\s*(\d+)")
+TAKEOVER = re.compile(r"MOD -- Player (.+?) set to AI Type: Remote Human Takeover")
+PLAYER_KILLED = re.compile(r"Player \[(.+?)\] killed on game tick \[\d+\] due to \[(.+?)\]")
 
 
 def parse_match(text):
@@ -71,6 +86,45 @@ def parse_match(text):
         elif players and "GAME -- " not in line:
             break  # 玩家行是连续的一段，读完就停
     return scenario, players
+
+
+def escape_match_key(text):
+    """启动时间 + 最近一局的开局日志行，结算前即可标记，重启软件后保持一致。"""
+    session = re.search(r"started at ([^\r\n]+)", text)
+    start = text.rfind("GAME -- Scenario:")
+    if not session or start < 0:
+        return None
+    line_start = text.rfind("\n", 0, start) + 1
+    return session.group(1) + "|" + text[line_start:].splitlines()[0]
+
+
+def load_escape_marks(path=None):
+    try:
+        with open(path or ESCAPE_PATH, encoding="utf-8") as f:
+            marks = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(marks, dict) or any(
+            not isinstance(games, list) or any(not isinstance(key, str) for key in games)
+            for games in marks.values()):
+        raise ValueError("逃跑记录格式错误，应为玩家 ID 对应的对局列表")
+    return marks
+
+
+def set_escape_mark(pid, match_key, marked, path=None):
+    path = path or ESCAPE_PATH
+    marks = load_escape_marks(path)
+    games = marks.setdefault(pid, [])
+    if marked and match_key not in games:
+        games.append(match_key)
+    elif not marked and match_key in games:
+        games.remove(match_key)
+    if not games:
+        marks.pop(pid)
+    # 写完再替换，避免中途退出破坏原记录。
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(marks, f, ensure_ascii=False, indent=2)
+    os.replace(path + ".tmp", path)
 
 
 def clock(line):
@@ -114,6 +168,212 @@ def live_ages(text):
     for line in text[start:].splitlines():
         track(ctx, line)
     return {pid: ctx.get("ages", {}).get(slot, {}) for pid, slot in ctx.get("slots", {}).items()}
+
+
+def parse_steam_ids(text):
+    """从日志提取 {profile_id: steam_id64}；PlayFab 与 Match Started 均在 Scenario 之前出现。"""
+    pf_to_pid = {}
+    steam_ids = {}
+    for line in text.splitlines():
+        m = PLAYFAB_PAIR.search(line)
+        if m:
+            pf_to_pid[m.group(2).upper()] = m.group(1)
+            continue
+        m = PLAYFAB_STEAM.search(line)
+        if m:
+            pid = pf_to_pid.get(m.group(1).upper())
+            if pid:
+                steam_ids[pid] = m.group(2)
+            continue
+        m = MATCH_STEAM.search(line)
+        if m:
+            steam_ids[m.group(1)] = m.group(2)
+    return steam_ids
+
+
+def _elapsed(t1, t2):
+    if t1 is None or t2 is None:
+        return None
+    d = t2 - t1
+    return d + 86400 if d < -43200 else d
+
+
+def live_exits(text, players=None):
+    """分析最近一局中玩家的中途退出/断线原因，返回 {profile_id: {kind, label, pf_reason, delay}}。"""
+    start = text.rfind("GAME -- Scenario:")
+    if start < 0:
+        return {}
+    if players is None:
+        _, players = parse_match(text)
+    if not players:
+        return {}
+    pids = {pid for _, pid, _ in players}
+    name_to_pids = {}
+    for name, pid, _ in players:
+        name_to_pids.setdefault(name, []).append(pid)
+    # PlayFab 映射建立在进图前，需扫最近一局之前的内容拿到最新配对
+    pf_to_pid = {m.group(2).upper(): m.group(1) for m in PLAYFAB_PAIR.finditer(text[:start])}
+    events = {}  # pid -> {pf_reason, pf_time, sync_time, takeover_time, killed_reason}
+    pending_ep = None  # 收集 EndpointDestroyed 后续几行的 remote/reason/playfab_id
+
+    def flush_ep():
+        nonlocal pending_ep
+        if not pending_ep:
+            return
+        pid = pf_to_pid.get(pending_ep.get("pf_id", ""))
+        if pending_ep.get("remote") and pid in pids:
+            ev = events.setdefault(pid, {})
+            ev.setdefault("pf_reason", pending_ep.get("reason"))
+            ev.setdefault("pf_time", pending_ep.get("time"))
+        pending_ep = None
+
+    for line in text[start:].splitlines():
+        if "roguemodedebriefingpage.xaml" in line or '"GameResultNotificationMessage"' in line:
+            break  # 已进入结算页，后续离房不算中途退出
+        t = clock(line)
+        if "PartyStateChangeType::EndpointDestroyed" in line:
+            flush_ep()
+            pending_ep = {"time": t, "remote": False, "reason": None, "pf_id": "", "lines": 0}
+            continue
+        if pending_ep is not None:
+            pending_ep["lines"] += 1
+            if "[PlayFab] Endpoint is remote" in line:
+                pending_ep["remote"] = True
+            else:
+                rm = PLAYFAB_REASON.search(line)
+                if rm:
+                    pending_ep["reason"] = int(rm.group(1))
+                else:
+                    em = PLAYFAB_ERASE.search(line)
+                    if em:
+                        pending_ep["pf_id"] = em.group(1).upper()
+                        flush_ep()
+                        continue
+            if pending_ep["lines"] >= 6:
+                flush_ep()
+        if "[ServerSynchronization] Peer disconnected" in line:
+            for ev in events.values():
+                if ev.get("pf_time") is not None and ev.get("sync_time") is None:
+                    ev["sync_time"] = t
+        tm = TAKEOVER.search(line)
+        if tm:
+            matched = name_to_pids.get(tm.group(1), [])
+            if len(matched) == 1:
+                events.setdefault(matched[0], {}).setdefault("takeover_time", t)
+        km = PLAYER_KILLED.search(line)
+        if km and km.group(2) != "unused player":
+            matched = name_to_pids.get(km.group(1), [])
+            if len(matched) == 1:
+                events.setdefault(matched[0], {}).setdefault("killed_reason", km.group(2))
+    flush_ep()
+
+    result = {}
+    for pid, ev in events.items():
+        reason = ev.get("pf_reason")
+        pf_t = ev.get("pf_time")
+        sync_t = ev.get("sync_time") if ev.get("sync_time") is not None else ev.get("takeover_time")
+        delay = _elapsed(pf_t, sync_t)
+        killed = (ev.get("killed_reason") or "").lower()
+        if reason == 0:
+            result[pid] = {"kind": "quit", "label": "主动退出（菜单/Alt+F4）", "pf_reason": 0, "delay": delay}
+        elif reason == 1:
+            if sync_t is not None:
+                if delay is not None and delay >= 20:
+                    label = f"疑似掉线/崩溃（失联后{round(delay)}秒超时）"
+                else:
+                    label = "非正常断开（Reason:1）"
+                result[pid] = {"kind": "drop", "label": label, "pf_reason": 1, "delay": delay}
+            else:
+                result[pid] = {"kind": "pending", "label": "PlayFab已失联（等待同步超时…）", "pf_reason": 1, "delay": None}
+        elif reason == 2:
+            result[pid] = {"kind": "kicked", "label": "被移出网络（Reason:2）", "pf_reason": 2, "delay": delay}
+        elif ev.get("takeover_time") is not None:
+            result[pid] = {"kind": "takeover", "label": "已退出（AI接管）", "pf_reason": None, "delay": None}
+        elif "surrender" in killed or "resign" in killed:
+            result[pid] = {"kind": "quit", "label": "主动投降", "pf_reason": None, "delay": None}
+    return result
+
+
+def _steam_result(online, game="", privacy=""):
+    online = (online or "").strip().lower()
+    game = html.unescape((game or "").strip())
+    privacy = (privacy or "").strip().lower()
+    if online == "in-game":
+        if "age of empires iv" in game.lower():
+            return {"state": "aoe4", "game": game, "privacy": privacy, "label": "Steam: 游戏中(AoE4)"}
+        short = (game[:16] + "…") if len(game) > 17 else (game or "其他游戏")
+        return {"state": "other_game", "game": game, "privacy": privacy, "label": f"Steam: 玩{short}"}
+    if online == "online":
+        return {"state": "online", "game": "", "privacy": privacy, "label": "Steam: 在线(未在游戏)"}
+    if privacy and privacy != "public":
+        return {"state": "private", "game": "", "privacy": privacy, "label": "Steam: 离线/私密"}
+    return {"state": "offline", "game": "", "privacy": privacy, "label": "Steam: 离线(或隐身)"}
+
+
+def parse_steam_xml(xml_text):
+    """解析 Steam 公开资料 XML，返回 {state, game, privacy, label}。"""
+    root = ET.fromstring(xml_text)
+    if root.tag == "response" and root.findtext("error"):
+        return {"state": "error", "game": "", "privacy": "", "label": "Steam: 查无此人"}
+    privacy = root.findtext("privacyState") or ""
+    online = root.findtext("onlineState") or ""
+    ig = root.find("inGameInfo")
+    game = ig.findtext("gameName") if ig is not None else ""
+    return _steam_result(online, game, privacy)
+
+
+def parse_steam_miniprofile(html_text):
+    """解析 Steam miniprofile HTML 片段（轻量且不易触发 429）。"""
+    m_state = re.search(r'class="persona\s+(in-game|online|offline)\b', html_text)
+    if not m_state:
+        raise ValueError("miniprofile 未找到在线状态")
+    m_game = re.search(r'class="miniprofile_game_name">([^<]+)<', html_text)
+    return _steam_result(m_state.group(1), m_game.group(1) if m_game else "")
+
+
+def parse_steam_profile_html(html_text):
+    """兜底解析 Steam 主页 HTML。"""
+    if "profile_private_info" in html_text and "profile_in_game_header" not in html_text:
+        return _steam_result("offline", "", "private")
+    m_hdr = re.search(r'class="profile_in_game_header"[^>]*>([^<]+)<', html_text)
+    hdr = (m_hdr.group(1) if m_hdr else "").strip().lower()
+    m_game = re.search(r'class="profile_in_game_name"[^>]*>([^<]+)<', html_text)
+    game = m_game.group(1) if m_game else ""
+    if "in-game" in hdr:
+        return _steam_result("in-game", game, "public")
+    if "online" in hdr:
+        return _steam_result("online", "", "public")
+    return _steam_result("offline", "", "public")
+
+
+def fetch_steam(steam_id):
+    headers = {"User-Agent": STEAM_UA, "Accept-Language": "en-US,en;q=0.9"}
+    acc_id = int(steam_id) - STEAM_ID64_BASE
+    try:
+        req = urllib.request.Request(STEAM_MINI.format(acc_id), headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return parse_steam_miniprofile(r.read().decode("utf-8", "replace"))
+    except Exception:
+        req = urllib.request.Request(STEAM_PROFILE.format(steam_id), headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return parse_steam_profile_html(r.read().decode("utf-8", "replace"))
+
+
+def exit_steam_hint(exit_info, steam_info, init_steam=None):
+    """结合退局日志与 Steam 状态给出简短辅助判断。"""
+    if not exit_info or not isinstance(steam_info, dict):
+        return ""
+    st = steam_info.get("state")
+    init_st = init_steam.get("state") if isinstance(init_steam, dict) else None
+    if st == "other_game":
+        return " · Steam已切其他游戏"
+    if st == "online":
+        return " · Steam仍在线(未断网)"
+    if st == "aoe4" and exit_info.get("kind") in ("drop", "takeover"):
+        return " · Steam仍在AoE4中"
+    if st == "offline" and init_st in ("aoe4", "online"):
+        return " · Steam同步离线(像真断网)"
+    return ""
 
 
 def mmss(seconds):
@@ -221,26 +481,44 @@ def save_new(rows, path=None):
     return len(new)
 
 
-# 网页里每个玩家一行只放各自的数据；同局/金牌胜率是按全部本地记录现算的，不存进 CSV
-PLAYER_COLS = ["玩家", "文明", "同局", "金牌胜率", *AGES, *(label for _, label in STATS), "APM"]
+# 网页里每个玩家一行只放各自的数据；同局/金牌胜率/逃跑是按全部本地记录现算的，不存进 CSV
+PLAYER_COLS = ["玩家", "文明", "同局", "金牌胜率", *AGES, *(label for _, label in STATS), "APM", "逃跑"]
 
 
-def write_html(records, path=None):
+def map_stats(records):
+    """按地图统计我自己的局数和金牌胜场，返回 [(地图中文名, 局数, 金牌胜数)]（按局数降序）。"""
+    stats = {}
+    for r in records:
+        if str(r.get("是我")) == "1" and r.get("地图"):
+            name = map_name(r["地图"])
+            n, gold = stats.get(name, (0, 0))
+            stats[name] = (n + 1, gold + int(r.get("结果") == "胜" and r.get("奖牌") == "金"))
+    return sorted(((k, v[0], v[1]) for k, v in stats.items()), key=lambda x: (-x[1], x[0]))
+
+
+def write_html(records, path=None, escape_path=None):
     """把记录写成浏览器能直接打开的网页：每局一块（局信息一行 + 每个玩家一行），最新的局在最上面。"""
     games = {}
     for r in records:
         games.setdefault(r.get("matchID"), []).append(r)
     esc = lambda v: html.escape(str(v if v is not None else ""))
+    try:
+        marks = load_escape_marks(escape_path)
+    except (OSError, ValueError):
+        marks = {}
     head = "".join(f"<th>{esc(c)}</th>" for c in PLAYER_COLS)
     blocks = []
     mates = {}
     for r in records:
-        pid = r.get("profile_id")
+        pid = str(r.get("profile_id") or "")
         if pid not in mates:
-            n, gold = with_me(records, pid) if str(r.get("是我")) != "1" else (0, 0)
-            mates[pid] = {"同局": n or "—", "金牌胜率": f"{gold * 100 // n}%" if n else "—"}
+            is_me = str(r.get("是我")) == "1"
+            n, gold = with_me(records, pid) if not is_me else (0, 0)
+            esc_n = len(marks.get(pid, [])) if not is_me else 0
+            mates[pid] = {"同局": n or "—", "金牌胜率": f"{gold * 100 // n}%" if n else "—",
+                          "逃跑": f"{esc_n}次" if esc_n else "—"}
     for rows in reversed(list(games.values())):
-        rows = [dict(r, **mates[r.get("profile_id")]) for r in rows]
+        rows = [dict(r, **mates[str(r.get("profile_id") or "")]) for r in rows]
         rows.sort(key=lambda r: str(r.get("是我")) != "1")  # 自己排第一
         g = rows[0]
         try:
@@ -258,14 +536,21 @@ def write_html(records, path=None):
                                    "".join(f"<td>{esc(r.get(c, ''))}</td>" for c in PLAYER_COLS))
             for r in rows)
         blocks.append(f'<tbody><tr class="game"><td colspan="{len(PLAYER_COLS)}">{info}</td></tr>{players}</tbody>')
+    ms = map_stats(records)
+    map_bar = ""
+    if ms:
+        chips = "".join(f'<span class="chip">{esc(m)} <b>{g * 100 // n}%</b> ({g}/{n})</span>' for m, n, g in ms)
+        map_bar = f'<div class="maps">各图金牌率：{chips}</div>'
     page = f"""<!doctype html><html lang="zh"><meta charset="utf-8"><title>炼狱战绩记录</title>
 <style>body{{font-family:"Microsoft YaHei",sans-serif;margin:16px;color:#222}}
 table{{border-collapse:collapse;font-size:14px}}th,td{{padding:4px 10px;white-space:nowrap;text-align:right}}
 td:nth-child(-n+2),th:nth-child(-n+2){{text-align:left}}
 th{{background:#eee;position:sticky;top:0;border-bottom:1px solid #ccc}}
 tr.game td{{text-align:left;background:#f3f5f8;font-weight:600;padding-top:14px;border-top:2px solid #9aa4b2}}
-tr.me{{background:#fff7d6}}b.win{{color:#1a7f37}}b.lose{{color:#c0392b}}</style>
-<h2>炼狱战绩记录</h2><p>{esc(summary(records))}（黄色行是你自己）</p>
+tr.me{{background:#fff7d6}}b.win{{color:#1a7f37}}b.lose{{color:#c0392b}}
+.maps{{margin:6px 0 12px;font-size:13px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}}
+.chip{{background:#f0f3f7;border:1px solid #d8dee6;border-radius:12px;padding:2px 9px}}</style>
+<h2>炼狱战绩记录</h2><p>{esc(summary(records))}（黄色行是你自己）</p>{map_bar}
 <table><thead><tr>{head}</tr></thead>{"".join(blocks)}</table></html>"""
     with open(path or HTML_PATH, "w", encoding="utf-8") as f:
         f.write(page)
@@ -341,6 +626,126 @@ def with_me(records, pid):
     return len(games), gold
 
 
+def _num(val):
+    try:
+        return float(val) if val not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def current_match_rows(text):
+    """若当前（最近）一局已出结算，返回 {profile_id: row}；对局进行中返回 {}。"""
+    start = text.rfind("GAME -- Scenario:")
+    if start < 0 or '"GameResultNotificationMessage"' not in text[start:]:
+        return {}
+    rows = parse_results(text[start:])
+    return {str(r["profile_id"]): r for r in rows}
+
+
+def _avg_apm(rows):
+    vals = [v for v in (_num(r.get("APM")) for r in rows) if v is not None]
+    return round(sum(vals) / len(vals)) if vals else None
+
+
+def my_profile(records):
+    """统计本地记录里我自己的历史均APM与对队友击杀比（我的总击杀 / 同局队友总击杀）。"""
+    mine = {r.get("matchID"): r for r in records if str(r.get("是我")) == "1"}
+    my_kills, mate_kills = 0.0, 0.0
+    for r in records:
+        mid = r.get("matchID")
+        if mid in mine and str(r.get("是我")) != "1":
+            yk, mk = _num(mine[mid].get("击杀")), _num(r.get("击杀"))
+            if yk is not None and mk is not None:
+                my_kills += yk
+                mate_kills += mk
+    return {
+        "apm": _avg_apm(list(mine.values())),
+        "kill_ratio": round(my_kills / mate_kills, 2) if mate_kills > 0 else None,
+    }
+
+
+def mate_profile(records, pid):
+    """统计本地记录里老队友的同局历史均APM与击杀比。"""
+    mine = {r.get("matchID"): r for r in records if str(r.get("是我")) == "1"}
+    mate_rows, mate_kills, my_kills = [], 0.0, 0.0
+    for r in records:
+        mid = r.get("matchID")
+        if str(r.get("profile_id")) == str(pid) and mid in mine and str(r.get("是我")) != "1":
+            mate_rows.append(r)
+            mk, yk = _num(r.get("击杀")), _num(mine[mid].get("击杀"))
+            if mk is not None and yk is not None:
+                mate_kills += mk
+                my_kills += yk
+    return {
+        "apm": _avg_apm(mate_rows),
+        "kill_ratio": round(mate_kills / my_kills, 2) if my_kills > 0 else None,
+    }
+
+
+def my_profile_with(records, pid):
+    """统计与指定队友同局的那些局里，我自己的历史均APM与击杀比（我的总击杀 / 该队友总击杀）。"""
+    mine = {r.get("matchID"): r for r in records if str(r.get("是我")) == "1"}
+    mids, my_kills, mate_kills = set(), 0.0, 0.0
+    for r in records:
+        mid = r.get("matchID")
+        if str(r.get("profile_id")) == str(pid) and mid in mine and str(r.get("是我")) != "1":
+            mids.add(mid)
+            yk, mk = _num(mine[mid].get("击杀")), _num(r.get("击杀"))
+            if yk is not None and mk is not None:
+                my_kills += yk
+                mate_kills += mk
+    return {
+        "apm": _avg_apm([mine[m] for m in mids]),
+        "kill_ratio": round(my_kills / mate_kills, 2) if mate_kills > 0 else None,
+    }
+
+
+def fmt_mate_profile(prof):
+    parts = []
+    if prof.get("apm") is not None:
+        parts.append(f"均APM {prof['apm']}")
+    if prof.get("kill_ratio") is not None:
+        parts.append(f"击杀比 {prof['kill_ratio']:.2f}x")
+    return " · ".join(parts)
+
+
+def fmt_match_row(row, my_row=None):
+    """格式化单局具体数据：APM、击杀、挂机秒数（若提供 my_row，则附带本局击杀比）。"""
+    parts = []
+    if row.get("APM") not in (None, ""):
+        parts.append(f"APM {row['APM']}")
+    if row.get("击杀") not in (None, ""):
+        parts.append(f"击杀 {row['击杀']}")
+    if row.get("挂机秒数") not in (None, ""):
+        parts.append(f"挂机 {row['挂机秒数']}s")
+    if my_row is not None:
+        mk, yk = _num(row.get("击杀")), _num(my_row.get("击杀"))
+        if mk is not None and yk and yk > 0:
+            parts.append(f"击杀比 {mk / yk:.2f}x")
+    return " · ".join(parts)
+
+
+def play_exit_alert(kind):
+    """队友主动退出/失联时异步轻响提示音（仅 Windows，无声卡环境静默忽略）。"""
+    def _beep():
+        try:
+            import winsound
+            if kind in ("quit", "kicked"):
+                try:
+                    winsound.Beep(880, 110)
+                    winsound.Beep(660, 140)
+                except RuntimeError:
+                    winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+            else:
+                try:
+                    winsound.Beep(520, 160)
+                except RuntimeError:
+                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        except Exception:
+            pass
+    threading.Thread(target=_beep, args=(), daemon=True).start()
+
+
 MAP_NAMES = (("coast", "争夺海岸"), ("daimyo", "大名风云"), ("forest", "森林之主"), ("steppe", "寸草必争"),
              ("sea_raid", "海上劫掠者"), ("scot", "地峡入侵"), ("desert", "失落沙漠"), ("tughlaq", "雷鸣与号角"),
              ("jungle", "雷鸣与号角"))
@@ -406,10 +811,13 @@ def fmt(player):
     return "   ".join(parts)
 
 
-def my_id(text):
-    """日志里服务器发给本机的消息第三项就是自己的 profile_id。"""
-    m = re.search(r'message=\[0,"\w+",(\d+),', text)
-    return m.group(1) if m else None
+def my_id(text, players):
+    """从服务器消息的接收者中识别本机玩家，并用本局名单核对。"""
+    ids = {pid for _, pid, _ in players}
+    recipients = set(re.findall(r'message=\[0,"\w+",([1-9]\d*),', text)) & ids
+    if len(recipients) == 1:
+        return next(iter(recipients))
+    return None
 
 
 # 窗口配色
@@ -421,6 +829,7 @@ FONT = "Microsoft YaHei UI"
 
 def run_gui():
     import tkinter as tk
+    from tkinter import messagebox
 
     root = tk.Tk()
     root.title("炼狱队友")
@@ -443,7 +852,9 @@ def run_gui():
     body.pack(fill="both", expand=True)
     foot = tk.Frame(root, bg=BG, pady=8)
     foot.pack(fill="x")
-    state = {"key": None, "info": {}, "me": None, "ages": {}}
+    state = {"key": None, "info": {}, "me": None, "ages": {}, "match_key": None, "match_rows": {},
+             "exits": {}, "steam_ids": {}, "steam": {}, "steam_init": {}, "steam_rechecked": set(),
+             "alerted": set(), "sound": True}
 
     def my_civ():
         players = state.get("last", (None, []))[1]
@@ -453,25 +864,114 @@ def run_gui():
         write_civ_html(load_csv(), first=my_civ())
         webbrowser.open(pathlib.Path(CIV_HTML_PATH).as_uri())
 
+    def open_record_page():
+        write_html(load_csv())
+        webbrowser.open(pathlib.Path(HTML_PATH).as_uri())
+
+    def toggle_sound():
+        state["sound"] = not state["sound"]
+        sound_btn.config(text=f"退局提示音：{'开' if state['sound'] else '关'}",
+                         fg=FG if state["sound"] else MUTED)
+
     btns = tk.Frame(foot, bg=BG)
     btns.pack()
-    for text, cmd in (("打开战绩表", lambda: webbrowser.open(pathlib.Path(HTML_PATH).as_uri())), ("文明升本", open_civ_page)):
+    for text, cmd in (("打开战绩表", open_record_page), ("文明升本", open_civ_page)):
         tk.Button(btns, text=text, command=cmd, bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG,
                   relief="flat", bd=0, font=(FONT, 9), padx=12, pady=3, cursor="hand2").pack(side="left", padx=4)
+    sound_btn = tk.Button(btns, text="退局提示音：开", command=toggle_sound, bg=CARD, fg=FG,
+                          activebackground=LINE, activeforeground=FG, relief="flat", bd=0,
+                          font=(FONT, 9), padx=10, pady=3, cursor="hand2")
+    sound_btn.pack(side="left", padx=4)
 
-    def card(name, pid, civ, records):
+    def mark_escape(pid, match_key, marked):
+        try:
+            set_escape_mark(pid, match_key, marked)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("保存逃跑标记失败", str(e), parent=root)
+            return
+        render(*state["last"])
+
+    def get_steam_id(pid):
+        sid = state["steam_ids"].get(pid)
+        if not sid:
+            p = state["info"].get(pid, {}).get("player")
+            if isinstance(p, dict) and p.get("steam_id"):
+                sid = str(p["steam_id"])
+        return sid
+
+    def query_steam(pid, key, is_init=False):
+        sid = get_steam_id(pid)
+        if not sid or state["key"] != key:
+            return
+        state["steam"][pid] = "查询中…"
+        if state.get("last"):
+            render(*state["last"])
+
+        def worker():
+            try:
+                res = fetch_steam(sid)
+            except urllib.error.HTTPError as e:
+                res = {"state": "error", "game": "", "privacy": "", "label": f"Steam: 失败({e.code})"}
+            except Exception:
+                res = {"state": "error", "game": "", "privacy": "", "label": "Steam: 查询失败"}
+            def done():
+                if state["key"] == key:
+                    state["steam"][pid] = res
+                    if is_init and pid not in state["steam_init"]:
+                        state["steam_init"][pid] = res
+                    if state.get("last"):
+                        render(*state["last"])
+            root.after(0, done)
+
+        threading.Thread(target=worker, args=(), daemon=True).start()
+
+    def card(name, pid, civ, records, marks, marks_error):
         is_me = pid == state["me"]
         bg = ME_CARD if is_me else CARD
         c = tk.Frame(body, bg=bg, padx=12, pady=8, highlightthickness=1, highlightbackground=LINE)
         c.pack(fill="x", pady=4)
+        if state["me"] and not is_me:
+            row = tk.Frame(c, bg=bg)
+            row.pack(side="bottom", fill="x", pady=(4, 0))
+            games = marks.get(pid, [])
+            match_key = state["match_key"]
+            marked = match_key in games
+            lab(row, "逃跑记录读取失败" if marks_error else f"手动记录：逃跑 {len(games)} 次",
+                10, BAD if marks_error or games else MUTED)
+            tk.Button(row, text="撤销本局逃跑" if marked else "标记本局逃跑",
+                      command=lambda: mark_escape(pid, match_key, not marked),
+                      state="normal" if match_key and not marks_error else "disabled",
+                      bg=LINE, fg=WARN if marked else FG, activebackground=CARD, activeforeground=FG,
+                      relief="flat", bd=0, font=(FONT, 9), padx=8, pady=2,
+                      cursor="hand2").pack(side="right")
+            exit_info = state["exits"].get(pid)
+            if exit_info:
+                erow = tk.Frame(c, bg=bg)
+                erow.pack(side="bottom", fill="x", pady=(4, 0))
+                ecolor = BAD if exit_info["kind"] in ("quit", "kicked") else WARN
+                hint = exit_steam_hint(exit_info, state["steam"].get(pid), state["steam_init"].get(pid))
+                lab(erow, f"本局退出：{exit_info['label']}{hint}", 10, ecolor, bold=True)
         top = tk.Frame(c, bg=bg)
         top.pack(fill="x")
         lab(top, name, 12, MEDAL_COLORS["金"] if is_me else FG, bold=True)
         lab(top, f"  {CIVS.get(civ, civ)}", 10, MUTED)
         info = state["info"].get(pid, {})
         p, coop = info.get("player"), info.get("coop")
-        if isinstance(p, dict):
-            lab(top, f"你 · {region(p)}" if is_me else region(p), 9, MUTED, side="right")
+        if is_me:
+            lab(top, f"你 · {region(p)}" if isinstance(p, dict) else "你", 9, MEDAL_COLORS["金"], side="right")
+        else:
+            sid_top = get_steam_id(pid)
+            if sid_top:
+                tk.Button(top, text="Steam",
+                          command=lambda s=sid_top: webbrowser.open(f"https://steamcommunity.com/profiles/{s}"),
+                          bg=LINE, fg=ACCENT, activebackground=CARD, activeforeground=FG,
+                          relief="flat", bd=0, font=(FONT, 8), padx=6, pady=1, cursor="hand2").pack(side="right", padx=(4, 0))
+            tk.Button(top, text="AoE4W",
+                      command=lambda p_id=pid: webbrowser.open(f"https://aoe4world.com/players/{p_id}"),
+                      bg=LINE, fg=ACCENT, activebackground=CARD, activeforeground=FG,
+                      relief="flat", bd=0, font=(FONT, 8), padx=6, pady=1, cursor="hand2").pack(side="right", padx=(6, 0))
+            if isinstance(p, dict):
+                lab(top, region(p), 9, MUTED, side="right")
         if not info:
             lab(c, "查询中…", 9, MUTED, fill="x")
             return
@@ -518,8 +1018,24 @@ def run_gui():
             lab(row, f"{who}平均 {text}（{len(games)}局）", 9, ACCENT, side="right")
         else:
             lab(row, f"{who}还没有记录", 9, MUTED, side="right")
-        # 第 3 行：和我的同局记录（只有本地记录）
-        if not is_me:
+        # 自己卡片：已结算显示本局具体数据（APM/击杀/挂机/击杀比），未结算显示历史均APM与击杀比
+        if is_me:
+            cur_me = state["match_rows"].get(pid)
+            other_rows = [r for k, r in state["match_rows"].items() if k != pid]
+            my_hist = fmt_mate_profile(my_profile(records))
+            if cur_me:
+                other_ref = {"击杀": sum(_num(r.get("击杀")) or 0 for r in other_rows)} if other_rows else None
+                cur_text = fmt_match_row(cur_me, other_ref)
+                if cur_text:
+                    mrow = tk.Frame(c, bg=bg)
+                    mrow.pack(fill="x", pady=(2, 0))
+                    lab(mrow, f"本局：{cur_text}" + (f"   （历史：{my_hist}）" if my_hist else ""), 9, MEDAL_COLORS["金"])
+            elif my_hist:
+                mrow = tk.Frame(c, bg=bg)
+                mrow.pack(fill="x", pady=(2, 0))
+                lab(mrow, f"历史：{my_hist}", 9, MUTED)
+        # 第 3 行：和我的同局记录（只有本地记录） + Steam 在线状态
+        if state["me"] and not is_me:
             n, gold = with_me(records, pid)
             row = tk.Frame(c, bg=bg)
             row.pack(fill="x", pady=(2, 0))
@@ -530,15 +1046,63 @@ def run_gui():
                 lab(row, f"（{gold}/{n}）", 9, MUTED)
             else:
                 lab(row, "第一次和你同局", 10, MUTED)
+            sid = get_steam_id(pid)
+            st = state["steam"].get(pid)
+            if sid:
+                cur_key = state["key"]
+                tk.Button(row, text="查Steam", command=lambda p=pid, k=cur_key: query_steam(p, k),
+                          bg=LINE, fg=FG, activebackground=CARD, activeforeground=FG,
+                          relief="flat", bd=0, font=(FONT, 8), padx=6, pady=1, cursor="hand2").pack(side="right")
+                if isinstance(st, dict):
+                    scolor = GOOD if st["state"] == "aoe4" else WARN if st["state"] in ("online", "other_game") else MUTED
+                    lab(row, st["label"] + "  ", 9, scolor, side="right")
+                elif isinstance(st, str):
+                    lab(row, f"Steam: {st}  ", 9, MUTED, side="right")
+            else:
+                lab(row, "Steam: 非Steam/未知", 9, MUTED, side="right")
+            cur_mate = state["match_rows"].get(pid)
+            cur_me = state["match_rows"].get(state["me"])
+            if cur_mate:
+                m_text = fmt_match_row(cur_mate, cur_me)
+                if m_text:
+                    prow = tk.Frame(c, bg=bg)
+                    prow.pack(fill="x", pady=(1, 0))
+                    lab(prow, f"本局队友：{m_text}", 9, FG)
+                if cur_me:
+                    y_text = fmt_match_row(cur_me, cur_mate)
+                    if y_text:
+                        mrow = tk.Frame(c, bg=bg)
+                        mrow.pack(fill="x", pady=(1, 0))
+                        lab(mrow, f"本局我的：{y_text}", 9, MEDAL_COLORS["金"])
+            elif n:
+                prof_text = fmt_mate_profile(mate_profile(records, pid))
+                if prof_text:
+                    prow = tk.Frame(c, bg=bg)
+                    prow.pack(fill="x", pady=(1, 0))
+                    lab(prow, f"同局队友：{prof_text}", 9, MUTED)
+                my_with_text = fmt_mate_profile(my_profile_with(records, pid))
+                if my_with_text:
+                    mrow = tk.Frame(c, bg=bg)
+                    mrow.pack(fill="x", pady=(1, 0))
+                    lab(mrow, f"同局我的：{my_with_text}", 9, MEDAL_COLORS["金"])
 
     def render(scenario, players):
         records = load_csv()
-        mine_lbl.config(text=summary(records).replace("本地记录：", "我的本地战绩  "))
+        caption = summary(records).replace("本地记录：", "我的本地战绩  ")
+        if not state["me"]:
+            caption += "    等待识别本人…"
+        mine_lbl.config(text=caption, fg=MUTED)
+        marks, marks_error = {}, None
+        try:
+            marks = load_escape_marks()
+        except (OSError, ValueError) as e:
+            marks_error = str(e)
+            mine_lbl.config(text=f"无法读取逃跑记录：{e}", fg=BAD)
         map_lbl.config(text=map_name(scenario))
         for w in body.winfo_children():
             w.destroy()
         for name, pid, civ in sorted(players, key=lambda p: p[1] != state["me"]):
-            card(name, pid, civ, records)
+            card(name, pid, civ, records, marks, marks_error)
 
     def lookup(pid, scenario, players, key):
         info = {}
@@ -551,24 +1115,43 @@ def run_gui():
             if state["key"] == key:
                 state["info"][pid] = info
                 render(scenario, players)
+                if pid != state["me"] and pid not in state["steam"] and get_steam_id(pid):
+                    query_steam(pid, key, is_init=True)
         root.after(0, done)
 
     def poll():
+        match_changed = False
+        need_render = False
         try:
             with open(LOG, encoding="utf-8", errors="replace") as f:
                 text = f.read()
-            state["me"] = state["me"] or my_id(text)
             scenario, players = parse_match(text)
+            if players:
+                me = my_id(text, players)
+                if me is None:
+                    own_ids = {r["profile_id"] for r in load_csv() if r["是我"] == "1"}
+                    if len(own_ids) == 1:
+                        me = next((pid for _, pid, _ in players if pid in own_ids), None)
+                match_key = escape_match_key(text)
+                match_changed = me != state["me"]
+                state["match_key"], state["me"] = match_key, me
+                state["steam_ids"] = parse_steam_ids(text)
             ages = live_ages(text)
             if ages != state["ages"]:
                 state["ages"] = ages
-                if state["key"]:
-                    render(*state["last"])  # 有人升本了
+                need_render = True
+            exits = live_exits(text, players) if players else {}
+            if exits != state["exits"]:
+                state["exits"] = exits
+                need_render = True
+            match_rows = current_match_rows(text) if players else {}
+            if match_rows != state["match_rows"]:
+                state["match_rows"] = match_rows
+                need_render = True
             try:
                 if save_new(parse_results(text)) or not os.path.exists(HTML_PATH):
                     write_html(load_csv())
-                    if state["key"]:
-                        render(*state["last"])  # 刚记了新的一局，刷新统计
+                    need_render = True
             except OSError as e:
                 mine_lbl.config(text=f"写不进记录文件：{e}", fg=BAD)
         except OSError:
@@ -576,12 +1159,30 @@ def run_gui():
             mine_lbl.config(text=f"找不到日志：{LOG}", fg=BAD)
         if not state["key"] and not players:
             mine_lbl.config(text=summary(load_csv()) + "    等待开局…")
-        key = (scenario, tuple(p[1] for p in players))
+        key = (state["match_key"], scenario, tuple(players))
         if players and key != state["key"]:
             state["key"], state["info"], state["last"] = key, {}, (scenario, players)
+            state["steam"], state["steam_init"], state["steam_rechecked"] = {}, {}, set()
+            # 刚切换到本局（或刚打开软件读到历史局）时，把已存在的退出状态标记为已提醒，避免启动瞬间乱响
+            state["alerted"] = {(key, pid, ex["kind"]) for pid, ex in state["exits"].items()}
             render(scenario, players)
             for _, pid, _ in players:
                 threading.Thread(target=lookup, args=(pid, scenario, players, key), daemon=True).start()
+        elif players and (match_changed or need_render):
+            render(scenario, players)
+        # 队友新出现断线/退出时，立即查一次 Steam 状态，并在 30 秒后再补查一次；同时触发声音提醒
+        if players and state["key"] == key:
+            for pid, ex in state["exits"].items():
+                if pid != state["me"] and ex["kind"] in ("quit", "drop", "kicked", "takeover", "pending"):
+                    tag = (key, pid, ex["kind"])
+                    if tag not in state["steam_rechecked"] and get_steam_id(pid):
+                        state["steam_rechecked"].add(tag)
+                        query_steam(pid, key)
+                        root.after(30000, lambda p=pid, k=key: query_steam(p, k))
+                    if tag not in state["alerted"]:
+                        state["alerted"].add(tag)
+                        if state["sound"]:
+                            play_exit_alert(ex["kind"])
         root.after(3000, poll)
 
     poll()
@@ -618,6 +1219,32 @@ def self_test():
     log = "\n".join(["RelicCardinal started at 2026-11-29 14:41", sample, start, res,
                      "(I) [15:30:29.181] [1]: RNT_StatsUpdate: Win notification, profileID 1001, race =5",
                      "(I) [15:30:29.181] [1]: RNT_StatsUpdate: Loss notification, profileID 2002, race =6"])
+    # 手动逃跑标记：同局去重、跨局累计、按 ID 区分、撤销与重新读取。
+    scratch = pathlib.Path(__file__).resolve().parent / "scratch"
+    scratch.mkdir(exist_ok=True)
+    escape_path = os.path.join(tempfile.mkdtemp(dir=scratch), "逃跑记录.json")
+    key = escape_match_key(log)
+    assert key and escape_match_key(log + "\nmore log lines") == key
+    assert escape_match_key("no match") is None
+    next_key = escape_match_key(log.replace("14:44:17.564", "16:44:17.564"))
+    assert next_key != key
+    assert load_escape_marks(escape_path) == {}
+    set_escape_mark("2002", key, True, escape_path)
+    set_escape_mark("2002", key, True, escape_path)
+    assert load_escape_marks(escape_path) == {"2002": [key]}
+    set_escape_mark("2002", next_key, True, escape_path)
+    set_escape_mark("3003", key, True, escape_path)
+    set_escape_mark("2002", key, False, escape_path)
+    assert load_escape_marks(escape_path) == {"2002": [next_key], "3003": [key]}
+    with open(escape_path, "w", encoding="utf-8") as f:
+        f.write('{"2002": 2}')
+    try:
+        set_escape_mark("2002", key, True, escape_path)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("损坏的逃跑记录不能被覆盖")
+    assert pathlib.Path(escape_path).read_text(encoding="utf-8") == '{"2002": 2}'
     timed = log.replace(start, start + "\n" + "\n".join([
         "(I) [14:44:30.000] [1]: GAME -- Starting mission: x",
         "(I) [14:45:00.000] [1]: GAME -- SimulationController::Pause 1",
@@ -656,7 +1283,8 @@ def self_test():
     assert map_name("rogue_forest_coop") == "森林之主" and map_name("rogue_tughlaq_jungle_coop") == "雷鸣与号角"
     assert map_name("xyz") == "xyz" and map_name(None) == ""
     assert streak(2) == "连胜2" and streak(-1) == "连败1" and streak(0) == "连胜0"
-    assert my_id('(I) [1]: message=[0,"PresenceMessage",523568,[[1]]]') == "523568" and my_id("") is None
+    assert my_id('message=[0,"PresenceMessage",0,[]]\nmessage=[0,"PresenceMessage",1001,[]]', players) == "1001"
+    assert my_id('message=[0,"PresenceMessage",9999,[]]', players) is None
     assert coop_info({30007: 2702, 30015: 2100}) == ({"金": 1, "银": 1, "铜": 0}, 7) and coop_info({})[1] is None
     hp = path[:-4] + ".html"
     write_html(rec + [{"玩家": "<b>", "是我": "0", "结果": "负"}], hp)
@@ -678,6 +1306,84 @@ def self_test():
     write_civ_html(civ_rec, first="英格兰人", path=cp)
     cpage = open(cp, encoding="utf-8").read()
     assert cpage.index("英格兰人") < cpage.index("金朝") and "当前文明" in cpage and "1:30" in cpage, cpage
+    # 退局原因识别与 Steam 状态解析
+    pre_match = "\n".join([
+        "(I) [15:15:23.462] [1]: PlayFabSessionHolder::AddRLinkIDPlayFabIDPair called for RLinkID 2002, PlayFabID 44417004307A55DB",
+        "(I) [15:15:23.462] [1]: [PlayFab] Received Platform Account ID from 44417004307A55DB : 76561198319544399 (1)",
+        "(I) [15:15:56.142] [1]: Match Started - [1001 /steam/76561198105353484], slot = 0, ranking = -1",
+        sample,
+    ])
+    assert parse_steam_ids(pre_match) == {"2002": "76561198319544399", "1001": "76561198105353484"}
+    assert live_exits(pre_match) == {}
+    # 情况1：PlayFab Reason:1 刚失联（尚未超时）
+    drop_pending = pre_match + "\n" + "\n".join([
+        "(I) [15:33:15.879] [1]: [PlayFab] PartyStateChangeType::EndpointDestroyed",
+        "(I) [15:33:15.879] [1]: [PlayFab] Endpoint is remote",
+        "(I) [15:33:15.879] [1]: [PlayFab] Reason: 1",
+        "(I) [15:33:15.879] [1]: PlayFabSessionHolder::ErasePairWithPlayFabID called for PlayFabID 44417004307A55DB",
+    ])
+    ex_p = live_exits(drop_pending)
+    assert ex_p["2002"]["kind"] == "pending" and "等待同步超时" in ex_p["2002"]["label"], ex_p
+    # 情况2：51 秒后帧同步超时 + AI 接管
+    drop_full = drop_pending + "\n" + "\n".join([
+        "(I) [15:34:06.719] [1]: [ServerSynchronization] Peer disconnected : StationID(usi:1), SyncFrame(8570)",
+        "(I) [15:34:11.840] [1]: MOD -- Player 队友 B set to AI Type: Remote Human Takeover (frame 8330) (CmdAI)",
+    ])
+    ex_d = live_exits(drop_full)
+    assert ex_d["2002"]["kind"] == "drop" and "51秒超时" in ex_d["2002"]["label"], ex_d
+    # 情况3：PlayFab Reason:0 主动退出
+    quit_log = drop_pending.replace("[PlayFab] Reason: 1", "[PlayFab] Reason: 0")
+    ex_q = live_exits(quit_log)
+    assert ex_q["2002"]["kind"] == "quit" and "主动退出" in ex_q["2002"]["label"], ex_q
+    # 情况4：结算页之后的断链不算中途退出
+    after_end = pre_match + "\n(I) [15:34:30.661] [1]: UI Async loading data:ui\\lobby\\pages\\roguemodedebriefingpage.xaml\n" + "\n".join([
+        "(I) [15:34:31.000] [1]: [PlayFab] PartyStateChangeType::EndpointDestroyed",
+        "(I) [15:34:31.000] [1]: [PlayFab] Endpoint is remote",
+        "(I) [15:34:31.000] [1]: [PlayFab] Reason: 0",
+        "(I) [15:34:31.000] [1]: PlayFabSessionHolder::ErasePairWithPlayFabID called for PlayFabID 44417004307A55DB",
+    ])
+    assert live_exits(after_end) == {}, live_exits(after_end)
+    # Steam XML 解析与交叉提示
+    st_aoe4 = parse_steam_xml("<profile><privacyState>public</privacyState><onlineState>in-game</onlineState><inGameInfo><gameName>Age of Empires IV: Anniversary Edition</gameName></inGameInfo></profile>")
+    st_other = parse_steam_xml("<profile><privacyState>public</privacyState><onlineState>in-game</onlineState><inGameInfo><gameName>Dota 2</gameName></inGameInfo></profile>")
+    st_on = parse_steam_xml("<profile><privacyState>public</privacyState><onlineState>online</onlineState></profile>")
+    st_priv = parse_steam_xml("<profile><privacyState>friendsonly</privacyState><onlineState>offline</onlineState></profile>")
+    st_off = parse_steam_xml("<profile><privacyState>public</privacyState><onlineState>offline</onlineState></profile>")
+    assert st_aoe4["state"] == "aoe4" and st_other["state"] == "other_game" and st_on["state"] == "online"
+    assert st_priv["state"] == "private" and st_off["state"] == "offline"
+    assert parse_steam_miniprofile('<span class="persona in-game">A</span><span class="miniprofile_game_name">Age of Empires IV: Anniversary Edition</span>')["state"] == "aoe4"
+    assert parse_steam_miniprofile('<span class="persona online">B</span>')["state"] == "online"
+    assert parse_steam_miniprofile('<span class="persona offline">C</span>')["state"] == "offline"
+    assert parse_steam_profile_html('<div class="profile_in_game_header">Currently Online</div>')["state"] == "online"
+    assert parse_steam_profile_html('<div class="profile_private_info">This profile is private.</div>')["state"] == "private"
+    assert "未断网" in exit_steam_hint(ex_d["2002"], st_on, st_aoe4)
+    assert "其他游戏" in exit_steam_hint(ex_d["2002"], st_other, st_aoe4)
+    assert "真断网" in exit_steam_hint(ex_d["2002"], st_off, st_aoe4)
+    assert exit_steam_hint(ex_d["2002"], st_priv, st_priv) == ""
+    # 老队友画像（只留均APM和击杀比）、本局具体数据、各图金牌率与战绩表逃跑列
+    prof_rec = [
+        {"matchID": "m1", "地图": "rogue_forest_coop", "profile_id": "1001", "是我": "1", "结果": "胜", "奖牌": "金", "击杀": "1000", "APM": "100", "挂机秒数": "10"},
+        {"matchID": "m1", "地图": "rogue_forest_coop", "profile_id": "2002", "是我": "0", "结果": "胜", "奖牌": "金", "击杀": "1200", "APM": "120", "挂机秒数": "20"},
+        {"matchID": "m2", "地图": "rogue_forest_coop", "profile_id": "1001", "是我": "1", "结果": "负", "奖牌": "银", "击杀": "500", "APM": "90", "挂机秒数": "15"},
+        {"matchID": "m2", "地图": "rogue_forest_coop", "profile_id": "2002", "是我": "0", "结果": "负", "奖牌": "银", "击杀": "300", "APM": "80", "挂机秒数": "40"},
+    ]
+    mp = mate_profile(prof_rec, "2002")
+    assert mp == {"apm": 100, "kill_ratio": 1.0}, mp
+    assert fmt_mate_profile(mp) == "均APM 100 · 击杀比 1.00x"
+    myp = my_profile(prof_rec)
+    assert myp == {"apm": 95, "kill_ratio": 1.0}, myp
+    assert my_profile_with(prof_rec, "2002") == myp
+    assert fmt_match_row({"APM": 107, "击杀": 2090, "挂机秒数": 29}, {"击杀": 4177}) == "APM 107 · 击杀 2090 · 挂机 29s · 击杀比 0.50x"
+    assert set(current_match_rows(log)) == {"1001", "2002"} and current_match_rows(pre_match) == {}
+    assert map_stats(prof_rec) == [("森林之主", 2, 1)], map_stats(prof_rec)
+    ep_html = os.path.join(os.path.dirname(path), "esc.json")
+    set_escape_mark("2002", "k1", True, ep_html)
+    hp2 = os.path.join(os.path.dirname(path), "t2.html")
+    write_html(prof_rec, hp2, escape_path=ep_html)
+    page2 = open(hp2, encoding="utf-8").read()
+    assert "<th>挂机秒数</th><th>APM</th><th>逃跑</th>" in page2 and "<td>1次</td>" in page2, page2
+    assert "低活跃秒数" not in page2
+    assert "各图金牌率：" in page2 and "森林之主 <b>50%</b> (1/2)" in page2, page2
     print("self-test ok")
 
 
